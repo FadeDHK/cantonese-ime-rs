@@ -338,14 +338,14 @@ dependencies = [
 
 [[package]]
 name = "ime-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ime-core",
 ]
 
 [[package]]
 name = "ime-compiler"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ime-core",
  "serde_json",
@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "ime-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64",
  "bincode",
@@ -367,7 +367,7 @@ dependencies = [
 
 [[package]]
 name = "ime-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ime-core",
  "serde",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "ime-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ime-core",
  "windows",
