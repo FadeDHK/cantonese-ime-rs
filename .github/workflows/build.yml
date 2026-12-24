@@ -1,0 +1,50 @@
+name: Build JyutIME (macOS & Windows)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-and-macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --release
+      - name: Build macOS JyutIME.app
+        if: hashFiles('data/jyutime.dat') != ''
+        run: bash macos/build_macos.sh
+      - name: Package macOS artifact
+        if: hashFiles('dist/JyutIME.app/Contents/MacOS/JyutIME') != ''
+        run: cd dist && zip -r JyutIME-macOS.zip JyutIME.app
+      - name: Upload macOS build
+        if: hashFiles('dist/JyutIME-macOS.zip') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: JyutIME-macOS
+          path: dist/JyutIME-macOS.zip
+
+  windows-tsf:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows TSF COM DLL
+        run: cargo build --release -p ime-win
+      - name: Package Windows bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Copy-Item target/release/jyutime_tsf.dll dist-win/
+          if (Test-Path data/jyutime.dat) { Copy-Item data/jyutime.dat dist-win/ }
+          Copy-Item windows/install_windows.ps1 dist-win/
+          Copy-Item windows/uninstall_windows.ps1 dist-win/
+          Compress-Archive -Path dist-win/* -DestinationPath JyutIME-Windows.zip -Force
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: JyutIME-Windows
+          path: JyutIME-Windows.zip

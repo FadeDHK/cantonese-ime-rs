@@ -1,0 +1,543 @@
+//! Native Windows 11 Light/Dark rounded candidate window rendered via Win32 GDI + DWM.
+//! Caches GDI fonts per DPI, listens to `WM_SETTINGCHANGE` for theme changes,
+//! clamps to monitor work area, renders `‹ ›` arrows and comments, and supports mouse click selection.
+
+use crate::guids::IME_CLASS_NAME;
+use ime_core::CompositionState;
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::sync::{Mutex, OnceLock};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, EndPaint, GetDC,
+    GetDeviceCaps, GetMonitorInfoW, GetTextExtentPoint32W, InvalidateRect, MonitorFromPoint,
+    ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, TextOutW, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FF_DONTCARE, FW_NORMAL, HFONT,
+    LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    TRANSPARENT,
+};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, RegisterClassExW, SetWindowPos, ShowWindow, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
+};
+
+struct HitRect {
+    left: i32,
+    right: i32,
+    digit_vk: u16,
+}
+
+struct UiState {
+    hwnd: isize,
+    comp: CompositionState,
+    is_dark: bool,
+    main_font: isize,
+    small_font: isize,
+    cached_dpi: i32,
+    hit_rects: Vec<HitRect>,
+}
+
+static UI_STATE: OnceLock<Mutex<UiState>> = OnceLock::new();
+
+fn detect_dark_mode() -> bool {
+    let mut val: u32 = 1;
+    let mut size = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut val as *mut u32 as *mut c_void),
+            Some(&mut size),
+        )
+    };
+    if status.is_ok() {
+        val == 0
+    } else {
+        false
+    }
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn scale(px: i32, dpi: i32) -> i32 {
+    ((px as f32) * (dpi as f32) / 96.0).round() as i32
+}
+
+unsafe fn ensure_fonts(state: &mut UiState, hwnd: HWND) -> (HFONT, HFONT, i32) {
+    let hdc = GetDC(hwnd);
+    let dpi = if !hdc.0.is_null() {
+        let d = GetDeviceCaps(hdc, LOGPIXELSX);
+        let _ = ReleaseDC(hwnd, hdc);
+        if d > 0 { d } else { 96 }
+    } else {
+        96
+    };
+
+    if state.cached_dpi != dpi || state.main_font == 0 || state.small_font == 0 {
+        if state.main_font != 0 {
+            let _ = DeleteObject(HFONT(state.main_font as *mut c_void));
+        }
+        if state.small_font != 0 {
+            let _ = DeleteObject(HFONT(state.small_font as *mut c_void));
+        }
+        let main = CreateFontW(
+            -scale(17, dpi),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            FF_DONTCARE.0 as u32,
+            w!("Noto Sans HK"),
+        );
+        let small = CreateFontW(
+            -scale(13, dpi),
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            FF_DONTCARE.0 as u32,
+            w!("Noto Sans HK"),
+        );
+        state.main_font = main.0 as isize;
+        state.small_font = small.0 as isize;
+        state.cached_dpi = dpi;
+    }
+    (
+        HFONT(state.main_font as *mut c_void),
+        HFONT(state.small_font as *mut c_void),
+        dpi,
+    )
+}
+
+unsafe fn measure_width(hdc: windows::Win32::Graphics::Gdi::HDC, text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let w = to_wide(text);
+    let mut sz = SIZE::default();
+    let _ = GetTextExtentPoint32W(hdc, &w[..w.len() - 1], &mut sz);
+    sz.cx
+}
+
+unsafe fn clamp_to_monitor(x: i32, y: i32, width: i32, height: i32, dpi: i32) -> (i32, i32) {
+    let pt = POINT { x, y };
+    let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+        return (x, y);
+    }
+    let work = mi.rcWork;
+    let margin = scale(4, dpi);
+    let mut cx = x;
+    let mut cy = y;
+    if cy + height > work.bottom - margin {
+        // Flip above caret line when overflowing bottom edge
+        cy = (y - height - scale(28, dpi)).max(work.top + margin);
+    }
+    if cx + width > work.right - margin {
+        cx = (work.right - width - margin).max(work.left + margin);
+    }
+    if cx < work.left + margin {
+        cx = work.left + margin;
+    }
+    (cx, cy)
+}
+
+unsafe fn send_digit_key(vk: u16) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
+}
+
+pub fn ensure_window(hinstance: HINSTANCE) -> HWND {
+    let mutex = UI_STATE.get_or_init(|| {
+        let class_name = to_wide(IME_CLASS_NAME);
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassExW(&wc);
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                PCWSTR(class_name.as_ptr()),
+                w!("JyutIME"),
+                WS_POPUP,
+                0,
+                0,
+                200,
+                36,
+                HWND::default(),
+                None,
+                hinstance,
+                None,
+            )
+            .unwrap_or_default()
+        };
+        // Enable Windows 11 rounded corners when supported
+        let corner = DWMWCP_ROUNDSMALL;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner as *const _ as *const c_void,
+                size_of::<i32>() as u32,
+            );
+        }
+        Mutex::new(UiState {
+            hwnd: hwnd.0 as isize,
+            comp: CompositionState::default(),
+            is_dark: detect_dark_mode(),
+            main_font: 0,
+            small_font: 0,
+            cached_dpi: 0,
+            hit_rects: Vec::with_capacity(8),
+        })
+    });
+    let guard = mutex.lock().unwrap();
+    HWND(guard.hwnd as *mut c_void)
+}
+
+pub fn hide_window() {
+    if let Some(mutex) = UI_STATE.get() {
+        if let Ok(guard) = mutex.lock() {
+            if guard.hwnd != 0 {
+                unsafe {
+                    let _ = ShowWindow(HWND(guard.hwnd as *mut c_void), SW_HIDE);
+                }
+            }
+        }
+    }
+}
+
+pub fn show_candidates(hinstance: HINSTANCE, comp: &CompositionState, x: i32, y: i32) {
+    let show_preedit = !comp.preedit.is_empty() && !comp.is_prediction;
+    if comp.page_candidates.is_empty() && !show_preedit {
+        hide_window();
+        return;
+    }
+    let hwnd = ensure_window(hinstance);
+    if hwnd.0.is_null() {
+        return;
+    }
+
+    let (width, height, dpi) = if let Some(mutex) = UI_STATE.get() {
+        if let Ok(mut guard) = mutex.lock() {
+            guard.comp = comp.clone();
+            guard.hit_rects.clear();
+            let (main_font, small_font, dpi) = unsafe { ensure_fonts(&mut guard, hwnd) };
+            let hdc = unsafe { GetDC(hwnd) };
+            let pad_x = scale(10, dpi);
+            let pill_pad = scale(6, dpi);
+            let gap = scale(6, dpi);
+            let mut total_w = pad_x;
+            let mut preedit_w = 0;
+
+            let mut hits: Vec<HitRect> = Vec::with_capacity(guard.comp.page_candidates.len());
+            if !hdc.0.is_null() {
+                unsafe {
+                    let old = SelectObject(hdc, small_font);
+                    if show_preedit {
+                        preedit_w = pad_x + measure_width(hdc, &guard.comp.preedit) + pad_x;
+                    }
+                    if guard.comp.has_prev_page {
+                        total_w += measure_width(hdc, "‹") + gap;
+                    }
+                    for item in &guard.comp.page_candidates {
+                        let start_x = total_w;
+                        let _ = SelectObject(hdc, small_font);
+                        let lbl = format!("{} ", item.label);
+                        let w_lbl = measure_width(hdc, &lbl);
+
+                        let _ = SelectObject(hdc, main_font);
+                        let w_txt = measure_width(hdc, &item.text);
+
+                        let mut w_cmt = 0;
+                        if !item.comment.is_empty() {
+                            let _ = SelectObject(hdc, small_font);
+                            let cmt = format!(" {}", item.comment);
+                            w_cmt = measure_width(hdc, &cmt);
+                        }
+                        let pill_w = pill_pad + w_lbl + w_txt + w_cmt + pill_pad;
+                        if let Some(digit) = item.label.bytes().next() {
+                            if (b'1'..=b'8').contains(&digit) {
+                                hits.push(HitRect {
+                                    left: start_x,
+                                    right: start_x + pill_w,
+                                    digit_vk: digit as u16,
+                                });
+                            }
+                        }
+                        total_w += pill_w + gap;
+                    }
+                    if guard.comp.has_next_page {
+                        let _ = SelectObject(hdc, small_font);
+                        total_w += measure_width(hdc, "›") + gap;
+                    }
+                    SelectObject(hdc, old);
+                    let _ = ReleaseDC(hwnd, hdc);
+                }
+            }
+            guard.hit_rects = hits;
+            total_w = (total_w + pad_x - gap).max(preedit_w);
+            let h = if show_preedit {
+                if guard.comp.page_candidates.is_empty() {
+                    scale(28, dpi)
+                } else {
+                    scale(60, dpi)
+                }
+            } else {
+                scale(38, dpi)
+            };
+            (total_w.clamp(scale(80, dpi), scale(1200, dpi)), h, dpi)
+        } else {
+            return;
+        }
+    } else {
+        return;
+    };
+
+    unsafe {
+        let (cx, cy) = clamp_to_monitor(x, y, width, height, dpi);
+        let _ = SetWindowPos(hwnd, None, cx, cy, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = InvalidateRect(hwnd, None, true);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    const WM_PAINT: u32 = 0x000F;
+    const WM_SETTINGCHANGE: u32 = 0x001A;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+
+    if msg == WM_SETTINGCHANGE {
+        if let Some(mutex) = UI_STATE.get() {
+            if let Ok(mut guard) = mutex.lock() {
+                guard.is_dark = detect_dark_mode();
+            }
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_LBUTTONDOWN {
+        let click_x = (lparam.0 & 0xFFFF) as i16 as i32;
+        let target_vk = UI_STATE.get().and_then(|m| {
+            let guard = m.lock().ok()?;
+            guard
+                .hit_rects
+                .iter()
+                .find(|r| click_x >= r.left && click_x <= r.right)
+                .map(|r| r.digit_vk)
+        });
+        if let Some(vk) = target_vk {
+            send_digit_key(vk);
+        }
+        return LRESULT(0);
+    }
+
+    if msg == WM_PAINT {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if let Some(mutex) = UI_STATE.get() {
+            if let Ok(mut guard) = mutex.lock() {
+                let mut rc = RECT::default();
+                rc.right = ps.rcPaint.right;
+                rc.bottom = ps.rcPaint.bottom;
+                let (main_font, small_font, dpi) = ensure_fonts(&mut guard, hwnd);
+
+                // Match Win11 Light / Dark theme palette
+                let (bg, border, text_col, label_col, comment_col, hilite_bg, hilite_text) =
+                    if guard.is_dark {
+                        (
+                            COLORREF(0x002C2C2C),
+                            COLORREF(0x00454545),
+                            COLORREF(0x00FFFFFF),
+                            COLORREF(0x00A0A0A0),
+                            COLORREF(0x00909090),
+                            COLORREF(0x004A4A4A),
+                            COLORREF(0x00FFFFFF),
+                        )
+                    } else {
+                        (
+                            COLORREF(0x00F9F9F9),
+                            COLORREF(0x00E0E0E0),
+                            COLORREF(0x001A1A1A),
+                            COLORREF(0x00707070),
+                            COLORREF(0x00888888),
+                            COLORREF(0x00EAE4E4),
+                            COLORREF(0x00000000),
+                        )
+                    };
+
+                let bg_brush = CreateSolidBrush(bg);
+                let border_pen = CreatePen(PS_SOLID, 1, border);
+                let old_brush = SelectObject(hdc, bg_brush);
+                let old_pen = SelectObject(hdc, border_pen);
+                let _ = RoundRect(hdc, 0, 0, rc.right, rc.bottom, scale(10, dpi), scale(10, dpi));
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                let _ = DeleteObject(bg_brush);
+                let _ = DeleteObject(border_pen);
+
+                let old_font = SelectObject(hdc, small_font);
+                let _ = SetBkMode(hdc, TRANSPARENT);
+
+                let pad_x = scale(10, dpi);
+                let pill_pad = scale(6, dpi);
+                let gap = scale(6, dpi);
+                let show_preedit = !guard.comp.preedit.is_empty() && !guard.comp.is_prediction;
+                let y_off = if show_preedit {
+                    let _ = SetTextColor(hdc, text_col);
+                    let pre_w = to_wide(&guard.comp.preedit);
+                    let _ = TextOutW(hdc, pad_x, scale(4, dpi), &pre_w[..pre_w.len() - 1]);
+                    scale(22, dpi)
+                } else {
+                    0
+                };
+                let mut cx = pad_x;
+                let cy_main = y_off + scale(9, dpi);
+                let cy_small = y_off + scale(12, dpi);
+
+                if guard.comp.has_prev_page {
+                    let _ = SetTextColor(hdc, label_col);
+                    let g = to_wide("‹");
+                    let _ = TextOutW(hdc, cx, cy_small, &g[..g.len() - 1]);
+                    cx += measure_width(hdc, "‹") + gap;
+                }
+
+                for (idx, item) in guard.comp.page_candidates.iter().enumerate() {
+                    let is_hilited = idx == guard.comp.highlighted_index;
+                    let lbl = format!("{} ", item.label);
+                    let cmt = if item.comment.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", item.comment)
+                    };
+
+                    let _ = SelectObject(hdc, small_font);
+                    let w_lbl = measure_width(hdc, &lbl);
+                    let w_cmt = measure_width(hdc, &cmt);
+
+                    let _ = SelectObject(hdc, main_font);
+                    let w_txt = measure_width(hdc, &item.text);
+
+                    let pill_w = pill_pad + w_lbl + w_txt + w_cmt + pill_pad;
+                    if is_hilited {
+                        let hb = CreateSolidBrush(hilite_bg);
+                        let hp = CreatePen(PS_SOLID, 0, hilite_bg);
+                        let ob = SelectObject(hdc, hb);
+                        let op = SelectObject(hdc, hp);
+                        let _ = RoundRect(
+                            hdc,
+                            cx,
+                            y_off + scale(4, dpi),
+                            cx + pill_w,
+                            y_off + scale(34, dpi),
+                            scale(6, dpi),
+                            scale(6, dpi),
+                        );
+                        SelectObject(hdc, ob);
+                        SelectObject(hdc, op);
+                        let _ = DeleteObject(hb);
+                        let _ = DeleteObject(hp);
+                    }
+
+                    let mut tx = cx + pill_pad;
+                    let _ = SelectObject(hdc, small_font);
+                    let _ = SetTextColor(hdc, label_col);
+                    let lbl_w = to_wide(&lbl);
+                    let _ = TextOutW(hdc, tx, cy_small, &lbl_w[..lbl_w.len() - 1]);
+                    tx += w_lbl;
+
+                    let _ = SelectObject(hdc, main_font);
+                    let _ = SetTextColor(hdc, if is_hilited { hilite_text } else { text_col });
+                    let txt_w = to_wide(&item.text);
+                    let _ = TextOutW(hdc, tx, cy_main, &txt_w[..txt_w.len() - 1]);
+                    tx += w_txt;
+
+                    if !cmt.is_empty() {
+                        let _ = SelectObject(hdc, small_font);
+                        let _ = SetTextColor(hdc, comment_col);
+                        let cmt_w = to_wide(&cmt);
+                        let _ = TextOutW(hdc, tx, cy_small, &cmt_w[..cmt_w.len() - 1]);
+                    }
+
+                    cx += pill_w + gap;
+                }
+
+                if guard.comp.has_next_page {
+                    let _ = SelectObject(hdc, small_font);
+                    let _ = SetTextColor(hdc, label_col);
+                    let g = to_wide("›");
+                    let _ = TextOutW(hdc, cx, cy_small, &g[..g.len() - 1]);
+                }
+
+                SelectObject(hdc, old_font);
+            }
+        }
+        let _ = EndPaint(hwnd, &ps);
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}

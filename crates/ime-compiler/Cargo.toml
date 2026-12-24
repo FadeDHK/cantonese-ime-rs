@@ -1,0 +1,9 @@
+[package]
+name = "ime-compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ime-core = { path = "../ime-core" }
+serde_json = "1"

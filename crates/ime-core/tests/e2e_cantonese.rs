@@ -1,0 +1,698 @@
+//! Exhaustive E2E test suite matching every verified case from our Rime test suite.
+
+use chrono::Local;
+use ime_core::algebra::derive_untoned;
+use ime_core::{CompiledBundle, Config, Engine, KeyCode, KeyEvent, UserDb};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+fn load_engine() -> Engine {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dat = manifest.join("../../data/jyutime.dat");
+    let t0 = Instant::now();
+    let bundle = CompiledBundle::load_from_file(&dat).expect("failed to load jyutime.dat");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_millis() < 2000,
+        "load took too long: {elapsed:?}"
+    );
+    Engine::new(Arc::new(bundle), Config::default(), UserDb::in_memory())
+}
+
+fn type_str(eng: &mut Engine, s: &str) -> Vec<String> {
+    eng.reset();
+    for ch in s.chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    eng.state()
+        .page_candidates
+        .into_iter()
+        .map(|c| c.text)
+        .collect()
+}
+
+fn type_all_pages(eng: &mut Engine, s: &str, max_pages: usize) -> Vec<String> {
+    eng.reset();
+    for ch in s.chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    let mut all: Vec<String> = eng
+        .state()
+        .page_candidates
+        .into_iter()
+        .map(|c| c.text)
+        .collect();
+    for _ in 1..max_pages {
+        if !eng.state().has_next_page {
+            break;
+        }
+        eng.process_key(KeyEvent::key(KeyCode::PageDown));
+        all.extend(eng.state().page_candidates.into_iter().map(|c| c.text));
+    }
+    all
+}
+
+#[test]
+fn algebra_full_zero_chain_audit() {
+    let eng = load_engine();
+    let mut bundle = CompiledBundle::load_from_file(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/jyutime.dat"),
+    )
+    .unwrap();
+    let _ = eng;
+    let mut umap: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for toned in bundle.canonical_toned_syllables.drain(..) {
+        let base = toned.trim_end_matches(|c: char| ('1'..='6').contains(&c));
+        let has_tone = base.len() < toned.len();
+        for (surf, _fuzzy) in derive_untoned(base, has_tone) {
+            umap.entry(surf).or_default().insert(base.to_string());
+        }
+    }
+
+    // Forbidden chain-reaction keys MUST be empty! (`yen` may only come from lettered `Yen jen1`, never `jyun`)
+    for bad in [
+        "zoo", "choo", "tsoo", "joo", "yet", "yn", "shy", "chy", "tsy", "chyu", "tsyu", "shyu",
+    ] {
+        assert!(
+            !umap.contains_key(bad),
+            "CHAIN POLLUTION! {bad} -> {:?}",
+            umap.get(bad)
+        );
+    }
+    if let Some(yen_srcs) = umap.get("yen") {
+        assert!(
+            !yen_srcs.contains("jyun") && !yen_srcs.contains("yuen"),
+            "yen chain pollution from jyun: {yen_srcs:?}"
+        );
+    }
+    for k in umap.keys() {
+        assert!(!k.contains("oey"), "*oey pollution found: {k}");
+    }
+
+    // Exact source assertions
+    let ye: Vec<_> = umap.get("ye").unwrap().iter().map(|s| s.as_str()).collect();
+    assert_eq!(ye, vec!["je"]);
+    let qo: Vec<_> = umap.get("qo").unwrap().iter().map(|s| s.as_str()).collect();
+    assert_eq!(qo, vec!["o"]);
+    let kwui: Vec<_> = umap
+        .get("kwui")
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str())
+        .collect();
+    assert_eq!(kwui, vec!["kui"]);
+
+    // Positive HK spellings
+    for (k, expected) in [
+        ("chut", &["ceot", "zeot"][..]),
+        ("shut", &["seot"][..]),
+        ("chun", &["ceon", "zeon"][..]),
+        ("tsun", &["ceon", "zeon"][..]),
+        ("shun", &["seon"][..]),
+        ("lun", &["leon"][..]),
+        ("lut", &["leot"][..]),
+        ("dun", &["deon"][..]),
+        ("duen", &["dyun"][..]),
+        ("duet", &["dyut"][..]),
+        ("huen", &["hyun"][..]),
+        ("huet", &["hyut"][..]),
+        ("shui", &["seoi"][..]),
+        ("sui", &["seoi"][..]),
+        ("hui", &["heoi"][..]),
+        ("kui", &["keoi", "kui"][..]),
+        ("heung", &["hoeng"][..]),
+        ("leung", &["loeng", "noeng"][..]),
+        ("cheung", &["coeng", "zoeng"][..]),
+        ("yeung", &["joeng"][..]),
+        ("sze", &["si"][..]),
+        ("tsz", &["zi"][..]),
+        ("yee", &["ji"][..]),
+        ("gok", &["gok", "gwok"][..]),
+        ("lei", &["lei", "nei"][..]),
+        ("o", &["o", "ngo"][..]),
+    ] {
+        let got = umap.get(k).unwrap_or_else(|| panic!("missing key {k}"));
+        for e in expected {
+            assert!(got.contains(*e), "{k} missing {e}: got {got:?}");
+        }
+    }
+}
+
+#[test]
+fn colloquial_and_hk_fuzzy_typing() {
+    let mut eng = load_engine();
+    for (seq, expect) in [
+        ("mgoi", "唔該"),
+        ("mhouyisi", "唔好意思"),
+        ("mhoujisi", "唔好意思"),
+        ("moumantai", "冇問題"),
+        ("yigaa", "而家"),
+        ("yiga", "而家"),
+        ("jigaa", "而家"),
+        ("yaumou", "有冇"),
+        ("jaumou", "有冇"),
+        ("huidou", "去到"),
+        ("heoidou", "去到"),
+        ("huimdou", "去唔到"),
+        ("heoimdou", "去唔到"),
+        ("chutmdou", "出唔到"),
+        ("ceotmdou", "出唔到"),
+        ("damdou", "打唔到"),
+        ("daamdou", "打唔到"),
+        ("yinggoi", "應該"),
+        ("jinggoi", "應該"),
+        ("homhoji", "可唔可以"),
+        ("ngaammngaam", "啱唔啱"),
+        ("cisin", "痴線"),
+        ("houzeng", "好正"),
+        ("hougui", "好攰"),
+        ("wangan", "揾緊"),
+        ("tengmdou", "聽唔到"),
+        ("haibin", "喺邊"),
+        ("meiting", "未聽"),
+        ("shui", "水"),
+        ("heung", "香"),
+        ("cheung", "張"),
+        ("leung", "兩"),
+        ("duen", "短"),
+        ("huet", "血"),
+        ("lun", "論"),
+        ("lut", "律"),
+        ("sze", "事"),
+        ("tsz", "字"),
+        ("yee", "二"),
+        ("gok", "國"),
+        ("lei", "你"),
+        ("o", "我"),
+        ("chut", "出"),
+        ("shun", "信"),
+    ] {
+        let cands = type_str(&mut eng, seq);
+        assert!(
+            cands.iter().any(|c| c == expect),
+            "{seq} expected {expect}, got {cands:?}"
+        );
+    }
+
+    // `chun` has 春 on page 1 or 2
+    let chun_all = type_all_pages(&mut eng, "chun", 3);
+    assert!(chun_all.iter().any(|c| c == "春"), "chun missing 春: {chun_all:?}");
+
+    // Tone-key filtering: `siqq` -> tone 6 (`事`/`是`)
+    let si6 = type_str(&mut eng, "siqq");
+    assert!(
+        si6.iter().any(|c| c == "事" || c == "是"),
+        "siqq expected 事/是, got {si6:?}"
+    );
+}
+
+#[test]
+fn zero_chain_pollution_runtime() {
+    let mut eng = load_engine();
+    let zoo = type_str(&mut eng, "zoo");
+    assert_eq!(zoo.first().map(|s| s.as_str()), Some("zoo"), "zoo -> {zoo:?}");
+    assert!(!zoo.iter().take(6).any(|c| matches!(c.as_str(), "豬" | "主" | "珠" | "joule")));
+
+    let ye = type_str(&mut eng, "ye");
+    assert!(!ye.iter().take(5).any(|c| matches!(c.as_str(), "魚" | "如" | "於" | "雨")));
+
+    let yet = type_str(&mut eng, "yet");
+    assert_eq!(yet.first().map(|s| s.as_str()), Some("yet"), "yet -> {yet:?}");
+    assert!(!yet.iter().take(5).any(|c| matches!(c.as_str(), "月" | "越" | "熱")));
+
+    let yen = type_str(&mut eng, "yen");
+    assert!(!yen.iter().take(5).any(|c| matches!(c.as_str(), "元" | "原" | "完" | "園")));
+
+    let shy = type_str(&mut eng, "shy");
+    assert_eq!(shy.first().map(|s| s.as_str()), Some("shy"), "shy -> {shy:?}");
+    assert!(!shy.iter().take(5).any(|c| matches!(c.as_str(), "書" | "輸" | "舒")));
+}
+
+#[test]
+fn english_uppercase_delayed_space_ttl_and_smart_punct() {
+    let mut eng = load_engine();
+    for word in ["OK", "API", "iPhone", "macOS", "I", "baby", "meeting", "notes"] {
+        let cands = type_str(&mut eng, word);
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some(word),
+            "{word} -> {cands:?}"
+        );
+        if word == "meeting" {
+            assert!(
+                cands.iter().all(|c| !c.contains("tea")),
+                "meeting Viterbi ASCII pollution: {cands:?}"
+            );
+        }
+    }
+
+    // 1. meeting + Space -> ',' commits half-width ',' (no leading space)
+    eng.reset();
+    eng.set_clock_for_test(Some(1000));
+    for ch in "meeting".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    let c1 = eng.process_key(KeyEvent::key(KeyCode::Space));
+    assert_eq!(c1.commit_text.as_deref(), Some("meeting"));
+    let comma = eng.process_key(KeyEvent::char(','));
+    assert!(comma.handled);
+    assert_eq!(comma.commit_text.as_deref(), Some(","));
+
+    // 2. meeting + Space -> notes + Space commits " notes" (delayed auto-space!)
+    eng.reset();
+    eng.set_clock_for_test(Some(2000));
+    for ch in "meeting".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    eng.process_key(KeyEvent::key(KeyCode::Space));
+    for ch in "notes".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    let c2 = eng.process_key(KeyEvent::key(KeyCode::Space));
+    assert_eq!(c2.commit_text.as_deref(), Some(" notes"));
+
+    // 3. TTL expiry: after 15 seconds (>10s), NO ghost space and NO half-width punct!
+    eng.reset();
+    eng.set_clock_for_test(Some(3000));
+    for ch in "meeting".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    eng.process_key(KeyEvent::key(KeyCode::Space));
+    eng.set_clock_for_test(Some(3015));
+    let lp = eng.process_key(KeyEvent::char('('));
+    assert_eq!(lp.commit_text.as_deref(), Some("（"));
+
+    // 4. Space on English prediction bar -> PassThrough (never hijacks into " room"!)
+    eng.reset();
+    eng.set_clock_for_test(Some(4000));
+    for ch in "meeting".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    eng.process_key(KeyEvent::key(KeyCode::Space));
+    assert!(eng.state().is_prediction);
+    let sp = eng.process_key(KeyEvent::key(KeyCode::Space));
+    assert!(!sp.handled, "Space after English should pass through!");
+    assert!(sp.commit_text.is_none());
+
+    // 5. Return resets punct_armed so next '(' is full-width '（'
+    eng.reset();
+    eng.set_clock_for_test(Some(5000));
+    for ch in "meeting".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    eng.process_key(KeyEvent::key(KeyCode::Space));
+    let ret = eng.process_key(KeyEvent::key(KeyCode::Return));
+    assert!(!ret.handled);
+    let lp2 = eng.process_key(KeyEvent::char('('));
+    assert_eq!(lp2.commit_text.as_deref(), Some("（"));
+}
+
+#[test]
+fn date_time_and_calculator() {
+    let mut eng = load_engine();
+    let today = Local::now().format("%Y年%m月%d日").to_string();
+
+    let date_c = type_str(&mut eng, "date");
+    assert_eq!(date_c.first().map(|s| s.as_str()), Some("date"));
+    assert!(date_c.iter().any(|c| c == &today), "date -> {date_c:?}");
+
+    let time_c = type_str(&mut eng, "time");
+    assert_eq!(time_c.first().map(|s| s.as_str()), Some("time"));
+
+    assert_eq!(type_str(&mut eng, "rq")[0], today);
+    assert_eq!(type_str(&mut eng, "ddate")[0], today);
+    assert_eq!(type_str(&mut eng, "/date")[0], today);
+    assert!(type_str(&mut eng, "sj")[0].contains(':'));
+    assert!(type_str(&mut eng, "ttime")[0].contains(':'));
+    assert!(type_str(&mut eng, "/time")[0].contains(':'));
+
+    assert_eq!(type_str(&mut eng, "=")[0], "=");
+    assert_eq!(type_str(&mut eng, "=125*8")[0], "1000");
+    assert_eq!(type_str(&mut eng, "=100*12%")[0], "12");
+    assert_eq!(type_str(&mut eng, "=0.1+0.2")[0], "0.3");
+    assert_eq!(type_str(&mut eng, "=10/3"), vec!["3.333333333", "3.33"]);
+    assert_eq!(type_str(&mut eng, "=2^10")[0], "1024");
+}
+
+#[test]
+fn single_m_and_hk_places() {
+    let mut eng = load_engine();
+    let m = type_str(&mut eng, "m");
+    assert_eq!(m[0], "唔");
+    assert!(m.iter().any(|c| c == "吳"));
+
+    assert_eq!(type_str(&mut eng, "tst")[0], "尖沙咀");
+    assert_eq!(type_str(&mut eng, "cwb")[0], "銅鑼灣");
+    assert_eq!(type_str(&mut eng, "ssp")[0], "深水埗");
+
+    for (code, place) in [("hh", "紅磡"), ("ss", "上水"), ("mk", "旺角"), ("yl", "元朗")] {
+        let cc = type_str(&mut eng, code);
+        assert_ne!(cc[0], place, "{code} should NOT hijack #1: {cc:?}");
+        assert!(
+            cc.iter().take(6).any(|c| c == place),
+            "{code} should include {place} on page 1: {cc:?}"
+        );
+    }
+}
+
+#[test]
+fn hk_prediction_passthrough_and_variants() {
+    let mut eng = load_engine();
+    // Commit `唔` -> clean 8-word HK prediction (NO emojis) + BackSpace/Return pass through
+    eng.reset();
+    eng.process_key(KeyEvent::char('m'));
+    let cm = eng.process_key(KeyEvent::key(KeyCode::Space));
+    assert_eq!(cm.commit_text.as_deref(), Some("唔"));
+    let preds: Vec<String> = cm.state.page_candidates.iter().map(|c| c.text.clone()).collect();
+    assert_eq!(preds.len(), 8);
+    assert!(preds.iter().any(|c| c == "該"));
+    assert!(cm.state.page_candidates.iter().all(|c| !c.is_emoji));
+
+    let bs = eng.process_key(KeyEvent::key(KeyCode::BackSpace));
+    assert!(!bs.handled, "BackSpace on prediction must pass through in 1 press!");
+    assert!(!bs.state.is_prediction);
+
+    // Return pass-through
+    eng.reset();
+    eng.process_key(KeyEvent::char('m'));
+    eng.process_key(KeyEvent::key(KeyCode::Space));
+    let ret = eng.process_key(KeyEvent::key(KeyCode::Return));
+    assert!(!ret.handled);
+
+    // `搭` -> `的士` whitelisted!
+    let daap = type_str(&mut eng, "daap");
+    let idx = daap.iter().position(|c| c == "搭").expect("搭 missing");
+    let resp = eng.process_key(KeyEvent::char((b'1' + idx as u8) as char));
+    let daap_preds: Vec<_> = resp.state.page_candidates.iter().map(|c| c.text.as_str()).collect();
+    assert!(daap_preds.contains(&"的士"), "搭 preds: {daap_preds:?}");
+
+    // `都` -> pure HK Cantonese
+    let dou = type_str(&mut eng, "dou");
+    let idx = dou.iter().position(|c| c == "都").expect("都 missing");
+    let resp = eng.process_key(KeyEvent::char((b'1' + idx as u8) as char));
+    let dou_preds: Vec<_> = resp.state.page_candidates.iter().map(|c| c.text.as_str()).collect();
+    assert!(dou_preds.contains(&"係") && !dou_preds.contains(&"是"), "都 preds: {dou_preds:?}");
+
+    // `為` -> HK variant normalized
+    let wai = type_str(&mut eng, "wai");
+    let idx = wai.iter().position(|c| c == "為").expect("為 missing");
+    let resp = eng.process_key(KeyEvent::char((b'1' + idx as u8) as char));
+    let wai_preds: Vec<_> = resp.state.page_candidates.iter().map(|c| c.text.as_str()).collect();
+    assert!(wai_preds.contains(&"咗"), "為 preds: {wai_preds:?}");
+}
+
+#[test]
+fn emoji_pairing_shift_app_options_and_symbols() {
+    let mut eng = load_engine();
+    assert_eq!(&type_str(&mut eng, "baby")[..2], &["baby", "👶🏻"]);
+    assert_eq!(&type_str(&mut eng, "OK")[..2], &["OK", "🆗"]);
+    let hoisam = type_str(&mut eng, "hoisam");
+    assert_eq!(hoisam[0], "開心");
+    assert!(hoisam.iter().take(3).any(|c| c == "🤩"));
+
+    // Shift tap commits raw code & toggles ASCII mode
+    eng.reset();
+    eng.process_key(KeyEvent::char('m'));
+    let st = eng.handle_shift_tap();
+    assert_eq!(st.commit_text.as_deref(), Some("m"));
+    assert!(st.state.ascii_mode);
+    let passthrough = eng.process_key(KeyEvent::char('a'));
+    assert!(!passthrough.handled);
+    let back = eng.handle_shift_tap();
+    assert!(!back.state.ascii_mode);
+
+    // app_options: Terminal / VSCode / Raycast / WindowsTerminal default to ASCII
+    for app in [
+        "com.apple.Terminal",
+        "com.microsoft.VSCode",
+        "com.raycast.macos",
+        "windowsterminal.exe",
+        "code.exe",
+    ] {
+        eng.set_client_app(app);
+        assert!(eng.state().ascii_mode, "{app} should default to ASCII");
+    }
+
+    // Symbol lookup `/arrow`
+    eng.set_client_app("com.apple.TextEdit");
+    assert!(!eng.state().ascii_mode);
+    let arrows = type_str(&mut eng, "/arrow");
+    assert!(!arrows.is_empty(), "/arrow should return symbols");
+}
+
+#[test]
+fn would_consume_key_matches_processor() {
+    use ime_core::Modifiers;
+    let mut eng = load_engine();
+
+    // Idle Chinese mode: letters & Chinese punct consumed, Ctrl+C passed through
+    assert!(eng.would_consume_key(&KeyEvent::char('a')));
+    assert!(eng.would_consume_key(&KeyEvent::char(',')));
+    assert!(!eng.would_consume_key(&KeyEvent {
+        code: KeyCode::Char('c'),
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    }));
+
+    // ASCII mode: everything passes through
+    eng.toggle_option("ascii_mode");
+    assert!(!eng.would_consume_key(&KeyEvent::char('a')));
+    assert!(!eng.would_consume_key(&KeyEvent::char(',')));
+    eng.toggle_option("ascii_mode");
+
+    // Prediction after Cantonese (`唔`): BackSpace/Return pass through, Space/'1' consumed
+    eng.reset();
+    eng.process_key(KeyEvent::char('m'));
+    eng.process_key(KeyEvent::key(KeyCode::Space));
+    assert!(eng.state().is_prediction);
+    assert!(!eng.would_consume_key(&KeyEvent::key(KeyCode::BackSpace)));
+    assert!(!eng.would_consume_key(&KeyEvent::key(KeyCode::Return)));
+    assert!(eng.would_consume_key(&KeyEvent::key(KeyCode::Space)));
+    assert!(eng.would_consume_key(&KeyEvent::char('1')));
+
+    // Prediction after English (`meeting`): Space passes through!
+    eng.reset();
+    eng.set_clock_for_test(Some(9000));
+    for ch in "meeting".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    eng.process_key(KeyEvent::key(KeyCode::Space));
+    assert!(eng.state().is_prediction);
+    assert!(!eng.would_consume_key(&KeyEvent::key(KeyCode::Space)));
+    assert!(!eng.would_consume_key(&KeyEvent::key(KeyCode::BackSpace)));
+    assert!(!eng.would_consume_key(&KeyEvent::key(KeyCode::Return)));
+}
+
+#[test]
+fn complete_prefix_viterbi_long_cursor_commit_raw_and_emoji_quota() {
+    // 1. Complete English prefix scan catches high-frequency words past early alphabetical cutoff
+    let bundle = CompiledBundle::load_from_file(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/jyutime.dat"),
+    )
+    .unwrap();
+    let comp_words: Vec<&str> = bundle
+        .prefix_english("comp", 10)
+        .into_iter()
+        .map(|e| bundle.en_text(e))
+        .collect();
+    assert!(
+        comp_words
+            .iter()
+            .any(|w| matches!(*w, "company" | "computer" | "complete" | "compared")),
+        "prefix_english(\"comp\") missed common words: {comp_words:?}"
+    );
+
+    // 2. Upgraded 1–4 syl Viterbi + bigram scoring handles longer HK sentences naturally
+    let mut eng = load_engine();
+    let long1 = type_str(&mut eng, "yigaahougui");
+    assert!(
+        long1.iter().take(3).any(|c| c == "而家好攰"),
+        "yigaahougui -> {long1:?}"
+    );
+    let long2 = type_str(&mut eng, "mhouyisingo");
+    assert!(
+        long2.iter().take(3).any(|c| c.contains("唔好意思")),
+        "mhouyisingo -> {long2:?}"
+    );
+
+    // 3. `cursor_pos` maps raw byte offset into segmented preedit ("mgoi" cursor 2 -> "m goi" cursor 3)
+    eng.reset();
+    for ch in "mgoi".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    eng.process_key(KeyEvent::key(KeyCode::Left));
+    eng.process_key(KeyEvent::key(KeyCode::Left));
+    let st = eng.state();
+    assert_eq!(st.preedit, "m goi");
+    assert_eq!(st.cursor_pos, 3, "expected cursor after 'g' in 'm goi': {st:?}");
+
+    // 4. `commit_raw()` commits uncommitted preedit instead of swallowing it on focus loss
+    let cr = eng.commit_raw();
+    assert_eq!(cr.commit_text.as_deref(), Some("mgoi"));
+    assert!(!eng.is_composing());
+
+    // 5. `is_idle_ascii()` fast path flag
+    assert!(!eng.is_idle_ascii());
+    eng.toggle_option("ascii_mode");
+    assert!(eng.is_idle_ascii());
+    eng.toggle_option("ascii_mode");
+    assert!(!eng.is_idle_ascii());
+
+    // 6. Emoji quota keeps page 1 clean on `hh` while preserving HK place `紅磡`
+    eng.reset();
+    for ch in "hh".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    let hh_state = eng.state();
+    let hh_emojis = hh_state.page_candidates.iter().filter(|c| c.is_emoji).count();
+    let hh_texts: Vec<&str> = hh_state.page_candidates.iter().map(|c| c.text.as_str()).collect();
+    assert!(hh_emojis <= 3, "hh page 1 has too many emojis: {hh_texts:?}");
+    assert!(hh_texts.contains(&"紅磡"), "hh page 1 missing 紅磡: {hh_texts:?}");
+
+    // 7. Single-letter consonant initials (`k`, `h`, `g`, `s`, `z`, `n`, `d`, `b`) show top chars immediately
+    for ch in ['k', 'h', 'g', 's', 'z', 'n', 'd', 'b', 'y'] {
+        let cands = type_str(&mut eng, &ch.to_string());
+        assert!(!cands.is_empty(), "single initial '{ch}' returned no candidates");
+    }
+}
+
+#[test]
+fn hk_colloquial_chinese_first_preedit_initials_context_and_paging() {
+    let mut eng = load_engine();
+
+    // 1. Everyday HK spoken Cantonese phrases rank #1 ahead of obscure English words (`dime` -> `啲咩`)
+    for (code, expected) in [
+        ("dime", "啲咩"),
+        ("zoume", "做咩"),
+        ("nidi", "呢啲"),
+        ("godi", "嗰啲"),
+        ("haidou", "喺度"),
+        ("gaaudim", "搞掂"),
+    ] {
+        let cands = type_str(&mut eng, code);
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some(expected),
+            "{code} should rank {expected} #1, got {cands:?}"
+        );
+    }
+
+    // 2. Common English words remain #1 in Chinese mode (`meeting`, `time`, `date`, `zoo`, `yet`, `shy`, `OK`, `come`, `home`, `game`)
+    for en in ["meeting", "time", "date", "zoo", "yet", "shy", "OK", "come", "home", "game"] {
+        let cands = type_str(&mut eng, en);
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some(en),
+            "{en} should remain #1, got {cands:?}"
+        );
+    }
+
+    // 3. Partial preedit NEVER drops trailing unmatched letters (`yig` -> `"yi g"`, `mhouy` ends with `'y'`)
+    eng.reset();
+    for ch in "yig".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    assert_eq!(eng.state().preedit, "yi g");
+
+    eng.reset();
+    for ch in "mhouy".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    assert!(
+        eng.state().preedit.ends_with('y'),
+        "mhouy dropped trailing 'y': {:?}",
+        eng.state().preedit
+    );
+
+    // 4. Canonical single-letter initials: `c` & `t` are NOT hijacked by `z`-derived `就`/`咗`
+    let c_cands = type_str(&mut eng, "c");
+    assert!(
+        c_cands.first().is_some_and(|w| w != "就" && w != "咗"),
+        "c hijacked by z-derived char: {c_cands:?}"
+    );
+    let t_cands = type_str(&mut eng, "t");
+    assert!(
+        t_cands.first().is_some_and(|w| w != "就" && w != "咗"),
+        "t hijacked by z-derived char: {t_cands:?}"
+    );
+
+    // 5. Context-aware re-ranking & personal bigram learning
+    eng.reset();
+    eng.set_clock_for_test(Some(10_000));
+    eng.process_key(KeyEvent::char('m'));
+    eng.process_key(KeyEvent::key(KeyCode::Space)); // commits `唔`
+    eng.process_key(KeyEvent::char('h'));
+    let after_m = eng.state().page_candidates;
+    let first_after_m = after_m.first().map(|c| c.text.as_str());
+    assert!(
+        matches!(first_after_m, Some("好") | Some("係")),
+        "after `唔`, `h` should rank `好` or `係` #1, got {after_m:?}"
+    );
+
+    // Learn personal bigram `去` -> `食`
+    for _ in 0..3 {
+        eng.reset();
+        for ch in "heoi".chars() {
+            eng.process_key(KeyEvent::char(ch));
+        }
+        eng.process_key(KeyEvent::key(KeyCode::Space)); // `去`
+        eng.process_key(KeyEvent::char('s'));
+        let s_cands = eng.state().page_candidates;
+        if let Some(pos) = s_cands.iter().position(|c| c.text == "食") {
+            eng.process_key(KeyEvent::char((b'1' + pos as u8) as char));
+        }
+    }
+    eng.reset();
+    for ch in "heoi".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    eng.process_key(KeyEvent::key(KeyCode::Space));
+    eng.process_key(KeyEvent::char('s'));
+    assert_eq!(
+        eng.state().page_candidates.first().map(|c| c.text.as_str()),
+        Some("食"),
+        "expected learned bigram 去->食 to rank 食 #1"
+    );
+
+    // 6. Standard Rime `=` / `-` paging while composing Cantonese
+    eng.reset();
+    for ch in "si".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    assert_eq!(eng.state().page_no, 0);
+    assert!(eng.state().has_next_page);
+    eng.process_key(KeyEvent::char('='));
+    assert_eq!(eng.state().page_no, 1);
+    eng.process_key(KeyEvent::char('-'));
+    assert_eq!(eng.state().page_no, 0);
+    // Calculator `=expr` still works!
+    assert_eq!(type_str(&mut eng, "=100*12%")[0], "12");
+}
+
+#[test]
+fn userdb_debounced_flush() {
+    let tmp_path = std::env::temp_dir().join(format!(
+        "jyutime_userdb_test_{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+    let mut db = UserDb::load_or_create(tmp_path.clone());
+    // 1st commit writes immediately (last_save_epoch == 0)
+    db.record("m goi", "唔該", 1000);
+    db.maybe_flush(1000).unwrap();
+    assert!(tmp_path.is_file());
+    // Subsequent commits within 30s & <20 writes stay buffered
+    db.record("ji gaa", "而家", 1005);
+    db.maybe_flush(1005).unwrap();
+    let mid = std::fs::read_to_string(&tmp_path).unwrap();
+    assert!(!mid.contains("而家"), "expected debounced write to defer disk flush");
+    // Explicit flush persists immediately
+    db.flush().unwrap();
+    let after = std::fs::read_to_string(&tmp_path).unwrap();
+    assert!(after.contains("而家"));
+    let _ = std::fs::remove_file(&tmp_path);
+}

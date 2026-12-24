@@ -1,0 +1,13 @@
+[package]
+name = "ime-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "jyutime_ffi"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+ime-core = { path = "../ime-core" }
+serde_json = "1"
