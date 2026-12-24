@@ -28,6 +28,26 @@ struct ActionResponse: Codable {
     let state: CompositionState
 }
 
+struct SyncSummary: Codable {
+    let ok: Bool
+    let backend: String
+    let message: String
+    let merged_userdb: Int
+    let custom_words_count: Int
+    let prefs_updated: Bool
+}
+
+struct GDriveStatus: Codable {
+    let connected: Bool
+    let email: String?
+}
+
+struct GDriveLoginResult: Codable {
+    let ok: Bool
+    let email: String?
+    let message: String
+}
+
 final class RustEngine {
     static let shared = RustEngine()
     private var ptr: OpaquePointer?
@@ -88,6 +108,56 @@ final class RustEngine {
         return consume(jyutime_reload_config(p))
     }
 
+    func reloadCustomWords() -> ActionResponse? {
+        guard let p = ptr else { return nil }
+        return consume(jyutime_reload_custom_words(p))
+    }
+
+    func syncAll() -> SyncSummary {
+        guard let p = ptr else {
+            return SyncSummary(
+                ok: false,
+                backend: "",
+                message: "輸入法引擎尚未初始化。",
+                merged_userdb: 0,
+                custom_words_count: 0,
+                prefs_updated: false
+            )
+        }
+        return consumeJSON(jyutime_sync_all(p), as: SyncSummary.self) ?? SyncSummary(
+            ok: false,
+            backend: "",
+            message: "同步回應解析失敗。",
+            merged_userdb: 0,
+            custom_words_count: 0,
+            prefs_updated: false
+        )
+    }
+
+    func gdriveStatus() -> GDriveStatus {
+        guard let p = ptr else { return GDriveStatus(connected: false, email: nil) }
+        return consumeJSON(jyutime_gdrive_status(p), as: GDriveStatus.self)
+            ?? GDriveStatus(connected: false, email: nil)
+    }
+
+    func gdriveLogin(clientId: String, clientSecret: String?) -> GDriveLoginResult {
+        guard let p = ptr else {
+            return GDriveLoginResult(ok: false, email: nil, message: "輸入法引擎尚未初始化。")
+        }
+        let raw: UnsafeMutablePointer<CChar>? = clientSecret.map {
+            jyutime_gdrive_login(p, clientId, $0)
+        } ?? jyutime_gdrive_login(p, clientId, nil)
+        return consumeJSON(raw, as: GDriveLoginResult.self)
+            ?? GDriveLoginResult(ok: false, email: nil, message: "登入回應解析失敗。")
+    }
+
+    func gdriveLogout() {
+        guard let p = ptr else { return }
+        if let raw = jyutime_gdrive_logout(p) {
+            jyutime_free_string(raw)
+        }
+    }
+
     func shiftTap() -> ActionResponse? {
         guard let p = ptr else { return nil }
         return consume(jyutime_shift_tap(p))
@@ -109,10 +179,14 @@ final class RustEngine {
     }
 
     private func consume(_ raw: UnsafeMutablePointer<CChar>?) -> ActionResponse? {
+        return consumeJSON(raw, as: ActionResponse.self)
+    }
+
+    private func consumeJSON<T: Decodable>(_ raw: UnsafeMutablePointer<CChar>?, as type: T.Type) -> T? {
         guard let raw = raw else { return nil }
         defer { jyutime_free_string(raw) }
         let str = String(cString: raw)
         guard let data = str.data(using: .utf8) else { return nil }
-        return try? decoder.decode(ActionResponse.self, from: data)
+        return try? decoder.decode(T.self, from: data)
     }
 }

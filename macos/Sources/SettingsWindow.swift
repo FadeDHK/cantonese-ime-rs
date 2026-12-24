@@ -14,6 +14,11 @@ struct JyutConfig: Codable, Equatable {
     var auto_space_ttl_secs: Int = 10
     var sync_dir: String? = nil
     var device_id: String = "mac-main"
+    var auto_sync_enabled: Bool = true
+    var auto_sync_interval_secs: Int = 300
+    var gdrive_client_id: String? = nil
+    var gdrive_client_secret: String? = nil
+    var updated_at: Int64 = 0
     var app_options: [String: AppOptionConfig] = JyutConfig.defaultAppOptions
 
     static let defaultAppOptions: [String: AppOptionConfig] = [
@@ -54,6 +59,10 @@ struct JyutConfig: Codable, Equatable {
         userDir.appendingPathComponent("config.json")
     }
 
+    static var customWordsURL: URL {
+        userDir.appendingPathComponent("custom_words.json")
+    }
+
     static func load() -> JyutConfig {
         let url = configURL
         guard let data = try? Data(contentsOf: url),
@@ -63,7 +72,8 @@ struct JyutConfig: Codable, Equatable {
         return cfg
     }
 
-    func save() {
+    mutating func save() {
+        updated_at = Int64(Date().timeIntervalSince1970)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(self) else { return }
@@ -84,22 +94,119 @@ struct JyutConfig: Codable, Equatable {
     }
 }
 
-final class SettingsViewModel: ObservableObject {
-    @Published var config: JyutConfig
-    @Published var statusMessage: String = ""
-    @Published var newAppId: String = ""
+struct CustomWordItem: Codable, Equatable, Identifiable {
+    var code: String
+    var text: String
+    var weight: Int = 500_000
+    var updated_at: Int64 = 0
+    var deleted: Bool = false
 
-    init() {
-        config = JyutConfig.load()
-    }
+    var id: String { "\(code)\t\(text)" }
+}
 
-    func reloadFromDisk() {
-        config = JyutConfig.load()
-        statusMessage = ""
+struct CustomWordsFile: Codable {
+    var entries: [CustomWordItem] = []
+
+    static func load() -> CustomWordsFile {
+        let url = JyutConfig.customWordsURL
+        guard let data = try? Data(contentsOf: url),
+              let cw = try? JSONDecoder().decode(CustomWordsFile.self, from: data) else {
+            return CustomWordsFile()
+        }
+        return cw
     }
 
     func save() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(self) else { return }
+        let url = JyutConfig.customWordsURL
+        let tmp = url.appendingPathExtension("tmp")
+        do {
+            try data.write(to: tmp, options: .atomic)
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try FileManager.default.moveItem(at: tmp, to: url)
+            }
+            _ = RustEngine.shared.reloadCustomWords()
+        } catch {
+            try? data.write(to: url, options: .atomic)
+            _ = RustEngine.shared.reloadCustomWords()
+        }
+    }
+}
+
+final class SettingsViewModel: ObservableObject {
+    @Published var config: JyutConfig
+    @Published var customWords: CustomWordsFile
+    @Published var statusMessage: String = ""
+    @Published var newAppId: String = ""
+    @Published var newWordCode: String = ""
+    @Published var newWordText: String = ""
+    @Published var gdriveConnected: Bool = false
+    @Published var gdriveEmail: String? = nil
+    @Published var gdriveClientId: String = ""
+    @Published var gdriveClientSecret: String = ""
+    @Published var isBusy: Bool = false
+
+    init() {
+        let cfg = JyutConfig.load()
+        config = cfg
+        customWords = CustomWordsFile.load()
+        gdriveClientId = cfg.gdrive_client_id ?? ""
+        gdriveClientSecret = cfg.gdrive_client_secret ?? ""
+        refreshGDriveStatus()
+    }
+
+    func reloadFromDisk() {
+        let cfg = JyutConfig.load()
+        config = cfg
+        customWords = CustomWordsFile.load()
+        gdriveClientId = cfg.gdrive_client_id ?? ""
+        gdriveClientSecret = cfg.gdrive_client_secret ?? ""
+        refreshGDriveStatus()
+    }
+
+    func refreshGDriveStatus() {
+        let st = RustEngine.shared.gdriveStatus()
+        gdriveConnected = st.connected
+        gdriveEmail = st.email
+    }
+
+    func save() {
+        config.gdrive_client_id = gdriveClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : gdriveClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        config.gdrive_client_secret = gdriveClientSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : gdriveClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
         config.save()
+    }
+
+    func loginGoogleDrive() {
+        let cid = gdriveClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cid.isEmpty else {
+            statusMessage = "請先填寫 Google OAuth Client ID。"
+            return
+        }
+        let sec = gdriveClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        save()
+        isBusy = true
+        statusMessage = "正在開啟瀏覽器進行 Google 授權…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = RustEngine.shared.gdriveLogin(clientId: cid, clientSecret: sec.isEmpty ? nil : sec)
+            DispatchQueue.main.async {
+                self.isBusy = false
+                self.refreshGDriveStatus()
+                self.statusMessage = res.message
+                if res.ok {
+                    self.syncNow()
+                }
+            }
+        }
+    }
+
+    func logoutGoogleDrive() {
+        RustEngine.shared.gdriveLogout()
+        refreshGDriveStatus()
+        statusMessage = "已登出 Google Drive。"
     }
 
     func chooseSyncFolder() {
@@ -118,16 +225,52 @@ final class SettingsViewModel: ObservableObject {
 
     func syncNow() {
         save()
-        let merged = RustEngine.shared.syncUserDb()
-        if merged < 0 {
-            statusMessage = "同步失敗：請先設定有效嘅 sync_dir 資料夾。"
-        } else {
-            statusMessage = "同步完成！已合併 \(merged) 份裝置詞庫。"
+        isBusy = true
+        statusMessage = "正在同步資料…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let summary = RustEngine.shared.syncAll()
+            DispatchQueue.main.async {
+                self.isBusy = false
+                self.statusMessage = summary.message
+                if summary.ok {
+                    self.reloadFromDisk()
+                }
+            }
         }
     }
 
     func openConfigFolder() {
         NSWorkspace.shared.open(JyutConfig.userDir)
+    }
+
+    func activeCustomWords() -> [CustomWordItem] {
+        customWords.entries.filter { !$0.deleted }
+            .sorted { ($0.code, $0.text) < ($1.code, $1.text) }
+    }
+
+    func addCustomWord() {
+        let code = newWordCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let text = newWordText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty && !text.isEmpty else { return }
+        let now = Int64(Date().timeIntervalSince1970)
+        if let idx = customWords.entries.firstIndex(where: { $0.code.lowercased() == code && $0.text == text }) {
+            customWords.entries[idx].deleted = false
+            customWords.entries[idx].updated_at = now
+        } else {
+            customWords.entries.append(CustomWordItem(code: code, text: text, weight: 500_000, updated_at: now, deleted: false))
+        }
+        newWordCode = ""
+        newWordText = ""
+        customWords.save()
+    }
+
+    func removeCustomWord(_ item: CustomWordItem) {
+        let now = Int64(Date().timeIntervalSince1970)
+        if let idx = customWords.entries.firstIndex(where: { $0.code == item.code && $0.text == item.text }) {
+            customWords.entries[idx].deleted = true
+            customWords.entries[idx].updated_at = now
+            customWords.save()
+        }
     }
 
     func addApp(_ rawId: String) {
@@ -161,39 +304,44 @@ struct SettingsView: View {
         TabView {
             generalTab
                 .tabItem {
-                    Label("一般", systemImage: "gearshape")
+                    Label("一般設定", systemImage: "gearshape")
                 }
 
             syncTab
                 .tabItem {
-                    Label("Win/Mac 同步", systemImage: "arrow.triangle.2.circlepath")
+                    Label("雲端同步", systemImage: "icloud")
+                }
+
+            customWordsTab
+                .tabItem {
+                    Label("自訂詞條", systemImage: "text.badge.plus")
                 }
 
             appsTab
                 .tabItem {
-                    Label("預設英文 App", systemImage: "app.dashed")
+                    Label("預設英文程式", systemImage: "app.dashed")
                 }
         }
         .padding(16)
-        .frame(width: 520, height: 420)
+        .frame(width: 560, height: 470)
     }
 
     private var generalTab: some View {
         Form {
             Section {
-                Toggle("單按 Shift 切換中／英文", isOn: Binding(
+                Toggle("單按 Shift 切換中文／英文模式", isOn: Binding(
                     get: { vm.config.shift_switch },
                     set: { vm.config.shift_switch = $0; vm.save() }
                 ))
-                Toggle("粵語 Emoji 建議", isOn: Binding(
+                Toggle("啟用粵語 Emoji 建議", isOn: Binding(
                     get: { vm.config.emoji_enabled },
                     set: { vm.config.emoji_enabled = $0; vm.save() }
                 ))
-                Toggle("粵英聯想詞", isOn: Binding(
+                Toggle("啟用粵英聯想詞", isOn: Binding(
                     get: { vm.config.prediction_enabled },
                     set: { vm.config.prediction_enabled = $0; vm.save() }
                 ))
-                Toggle("香港繁體字形", isOn: Binding(
+                Toggle("使用香港繁體字形", isOn: Binding(
                     get: { vm.config.hk_variants_enabled },
                     set: { vm.config.hk_variants_enabled = $0; vm.save() }
                 ))
@@ -216,19 +364,19 @@ struct SettingsView: View {
                     get: { vm.config.auto_space_ttl_secs },
                     set: { vm.config.auto_space_ttl_secs = $0; vm.save() }
                 ), in: 3...30) {
-                    Text("英文自動空格／智能標點 TTL：\(vm.config.auto_space_ttl_secs) 秒")
+                    Text("英文自動空格／智能標點有效時間：\(vm.config.auto_space_ttl_secs) 秒")
                 }
             } header: {
-                Text("候選窗與中英混打")
+                Text("候選視窗與中英混打")
             }
 
             Section {
                 HStack {
-                    Button("喺 Finder 打開設定資料夾") {
+                    Button("開啟設定資料夾") {
                         vm.openConfigFolder()
                     }
                     Spacer()
-                    Text("改動即時生效，無需重啟")
+                    Text("變更即時生效，無需重新啟動")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -240,12 +388,67 @@ struct SettingsView: View {
     private var syncTab: some View {
         Form {
             Section {
+                HStack {
+                    Image(systemName: vm.gdriveConnected ? "checkmark.circle.fill" : "circle.dashed")
+                        .foregroundColor(vm.gdriveConnected ? .green : .secondary)
+                    if vm.gdriveConnected {
+                        Text("已連線：\(vm.gdriveEmail ?? "Google 帳號")")
+                    } else {
+                        Text("尚未登入 Google Drive")
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    if vm.gdriveConnected {
+                        Button("登出") {
+                            vm.logoutGoogleDrive()
+                        }
+                        .disabled(vm.isBusy)
+                    } else {
+                        Button("登入 Google Drive") {
+                            vm.loginGoogleDrive()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(vm.isBusy)
+                    }
+                }
+
+                TextField("Google OAuth Client ID", text: $vm.gdriveClientId)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { vm.save() }
+                SecureField("Google OAuth Client Secret（選填）", text: $vm.gdriveClientSecret)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { vm.save() }
+                Text("僅存取應用程式專用隱藏空間（appDataFolder），不會讀取您的其他 Google Drive 檔案。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } header: {
+                Text("Google Drive 雲端同步（詞頻、習慣、偏好設定及自訂詞條）")
+            }
+
+            Section {
+                Toggle("啟用背景自動同步", isOn: Binding(
+                    get: { vm.config.auto_sync_enabled },
+                    set: { vm.config.auto_sync_enabled = $0; vm.save() }
+                ))
+                Picker("自動同步間隔", selection: Binding(
+                    get: { vm.config.auto_sync_interval_secs },
+                    set: { vm.config.auto_sync_interval_secs = $0; vm.save() }
+                )) {
+                    Text("每 1 分鐘").tag(60)
+                    Text("每 5 分鐘").tag(300)
+                    Text("每 15 分鐘").tag(900)
+                    Text("每 30 分鐘").tag(1800)
+                }
                 TextField("裝置名稱 (device_id)", text: Binding(
                     get: { vm.config.device_id },
                     set: { vm.config.device_id = $0; vm.save() }
                 ))
                 .textFieldStyle(.roundedBorder)
+            } header: {
+                Text("自動同步選項")
+            }
 
+            Section {
                 HStack {
                     Text(vm.config.sync_dir ?? "尚未設定")
                         .foregroundColor(vm.config.sync_dir == nil ? .secondary : .primary)
@@ -259,22 +462,23 @@ struct SettingsView: View {
                         Button("清除") {
                             vm.config.sync_dir = nil
                             vm.save()
-                            vm.statusMessage = "已清除同步資料夾。"
+                            vm.statusMessage = "已清除備用同步資料夾。"
                         }
                     }
                 }
             } header: {
-                Text("雲端同步資料夾（例如 iCloud Drive / OneDrive）")
+                Text("備用：本機同步資料夾（未登入 Google Drive 時使用）")
             }
 
             Section {
                 HStack {
-                    Button("立即同步個人詞庫") {
+                    Button("立即同步") {
                         vm.syncNow()
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(vm.isBusy)
                     Spacer()
-                    Button("打開本機資料夾") {
+                    Button("開啟本機資料夾") {
                         vm.openConfigFolder()
                     }
                 }
@@ -283,16 +487,58 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
-            } header: {
-                Text("無衝突合併（Mac + Windows 共用）")
             }
         }
         .formStyle(.grouped)
     }
 
+    private var customWordsTab: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("新增個人常用詞彙或簡碼，儲存後即時生效，並隨雲端同步至 Windows 與 macOS。")
+                .font(.caption)
+                .foregroundColor(.secondary)
+
+            List {
+                ForEach(vm.activeCustomWords()) { item in
+                    HStack {
+                        Text(item.code)
+                            .font(.system(.body, design: .monospaced))
+                            .frame(width: 120, alignment: .leading)
+                        Text(item.text)
+                        Spacer()
+                        Button {
+                            vm.removeCustomWord(item)
+                        } label: {
+                            Image(systemName: "trash")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            HStack {
+                TextField("編碼（例如 wfh）", text: $vm.newWordCode)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 160)
+                TextField("詞語（例如 在家工作）", text: $vm.newWordText)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        vm.addCustomWord()
+                    }
+                Button("新增") {
+                    vm.addCustomWord()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(.top, 4)
+    }
+
     private var appsTab: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("以下程式啟動時預設英文模式（入去之後仍可單按 Shift 隨時切換）：")
+            Text("以下程式啟動時預設為英文模式（進入程式後仍可單按 Shift 隨時切換）：")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -325,15 +571,15 @@ struct SettingsView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8))
 
             HStack {
-                TextField("Bundle ID 或 Windows exe (例如 com.apple.Terminal)", text: $vm.newAppId)
+                TextField("Bundle ID 或 Windows 執行檔名稱（例如 com.apple.Terminal）", text: $vm.newAppId)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit {
                         vm.addApp(vm.newAppId)
                     }
-                Button("加入") {
+                Button("新增") {
                     vm.addApp(vm.newAppId)
                 }
-                Menu("加入已開 App") {
+                Menu("加入執行中程式") {
                     ForEach(vm.runningApps(), id: \.bundleId) { app in
                         Button("\(app.name) (\(app.bundleId))") {
                             vm.addApp(app.bundleId)

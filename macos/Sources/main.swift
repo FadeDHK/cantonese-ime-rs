@@ -8,17 +8,48 @@ let bundleID = Bundle.main.bundleIdentifier ?? "org.jyutime.inputmethod.JyutIME"
 _ = RustEngine.shared
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var autoSyncTimer: Timer?
+    private var lastAutoSyncAt: TimeInterval = 0
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         if CommandLine.arguments.contains("--settings") {
             DispatchQueue.main.async {
                 SettingsWindowController.shared.show()
             }
         }
+        startAutoSyncTimer()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         SettingsWindowController.shared.show()
         return true
+    }
+
+    private func startAutoSyncTimer() {
+        // Trigger initial background sync shortly after launch, then check every 60s
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15) { [weak self] in
+            self?.runAutoSyncIfDue()
+        }
+        autoSyncTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            DispatchQueue.global(qos: .utility).async {
+                self?.runAutoSyncIfDue()
+            }
+        }
+    }
+
+    private func runAutoSyncIfDue() {
+        let cfg = JyutConfig.load()
+        guard cfg.auto_sync_enabled else { return }
+        let hasCloud = RustEngine.shared.gdriveStatus().connected
+        let hasFolder = (cfg.sync_dir?.isEmpty == false)
+        guard hasCloud || hasFolder else { return }
+
+        let now = Date().timeIntervalSince1970
+        let interval = TimeInterval(max(60, cfg.auto_sync_interval_secs))
+        if now - lastAutoSyncAt >= interval {
+            lastAutoSyncAt = now
+            _ = RustEngine.shared.syncAll()
+        }
     }
 }
 

@@ -197,6 +197,114 @@ pub extern "C" fn jyutime_reload_config(engine: *mut JyutEngine) -> *mut c_char 
     response_to_cstr(&resp)
 }
 
+/// Reload `custom_words.json` from `user_dir` live.
+#[no_mangle]
+pub extern "C" fn jyutime_reload_custom_words(engine: *mut JyutEngine) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let resp = unsafe {
+        let mut guard = (*engine).inner.lock().unwrap();
+        guard.reload_custom_words()
+    };
+    response_to_cstr(&resp)
+}
+
+fn json_to_cstr<T: serde::Serialize>(val: &T) -> *mut c_char {
+    let s = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string());
+    CString::new(s).unwrap().into_raw()
+}
+
+/// Sync user frequencies, personal bigrams, custom words, and preferences.
+#[no_mangle]
+pub extern "C" fn jyutime_sync_all(engine: *mut JyutEngine) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let res = unsafe {
+        let mut guard = (*engine).inner.lock().unwrap();
+        guard.sync_all()
+    };
+    let summary = match res {
+        Ok(s) => s,
+        Err(msg) => ime_core::SyncSummary {
+            ok: false,
+            backend: String::new(),
+            message: msg,
+            merged_userdb: 0,
+            custom_words_count: 0,
+            prefs_updated: false,
+        },
+    };
+    json_to_cstr(&summary)
+}
+
+/// Return current Google Drive connection status as JSON `{connected, email}`.
+#[no_mangle]
+pub extern "C" fn jyutime_gdrive_status(engine: *mut JyutEngine) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let st = unsafe {
+        let guard = (*engine).inner.lock().unwrap();
+        guard.gdrive_status()
+    };
+    json_to_cstr(&st)
+}
+
+/// Blocking OAuth 2.0 loopback login (must be called from a background thread).
+#[no_mangle]
+pub extern "C" fn jyutime_gdrive_login(
+    engine: *mut JyutEngine,
+    client_id: *const c_char,
+    client_secret: *const c_char,
+) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let cid = cstr_to_string(client_id).unwrap_or_default();
+    let csec = cstr_to_string(client_secret);
+    let dir = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Application Support/JyutIME"))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let out = match ime_core::gdrive::login_with_loopback(&dir, &cid, csec.as_deref()) {
+        Ok(tok) => {
+            if let Ok(mut guard) = unsafe { (*engine).inner.lock() } {
+                guard.config.gdrive_client_id = Some(cid);
+                guard.config.gdrive_client_secret = csec.filter(|s| !s.trim().is_empty());
+                let _ = guard.config.save_to(&dir.join("config.json"));
+            }
+            serde_json::json!({
+                "ok": true,
+                "email": tok.email,
+                "message": "Google Drive 登入成功。"
+            })
+        }
+        Err(msg) => serde_json::json!({
+            "ok": false,
+            "email": null,
+            "message": msg
+        }),
+    };
+    json_to_cstr(&out)
+}
+
+/// Clear stored Google Drive OAuth token.
+#[no_mangle]
+pub extern "C" fn jyutime_gdrive_logout(engine: *mut JyutEngine) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let mut guard = (*engine).inner.lock().unwrap();
+        guard.gdrive_logout();
+    }
+    json_to_cstr(&serde_json::json!({
+        "ok": true,
+        "message": "已登出 Google Drive。"
+    }))
+}
+
 #[no_mangle]
 pub extern "C" fn jyutime_shift_tap(engine: *mut JyutEngine) -> *mut c_char {
     if engine.is_null() {

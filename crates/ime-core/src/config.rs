@@ -5,10 +5,25 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppOption {
     #[serde(default)]
     pub ascii_mode: bool,
+}
+
+/// Subset of user preferences synced across devices via Google Drive or `sync_dir`.
+/// Local-only fields (`device_id`, `sync_dir`, OAuth credentials) are intentionally excluded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncedPrefs {
+    pub page_size: usize,
+    pub emoji_enabled: bool,
+    pub prediction_enabled: bool,
+    pub hk_variants_enabled: bool,
+    pub shift_switch: bool,
+    pub auto_space_ttl_secs: i64,
+    pub app_options: BTreeMap<String, AppOption>,
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +44,16 @@ pub struct Config {
     pub sync_dir: Option<PathBuf>,
     #[serde(default = "default_device_id")]
     pub device_id: String,
+    #[serde(default = "default_true")]
+    pub auto_sync_enabled: bool,
+    #[serde(default = "default_auto_sync_interval")]
+    pub auto_sync_interval_secs: u64,
+    #[serde(default)]
+    pub gdrive_client_id: Option<String>,
+    #[serde(default)]
+    pub gdrive_client_secret: Option<String>,
+    #[serde(default)]
+    pub updated_at: i64,
     #[serde(default = "default_app_options")]
     pub app_options: BTreeMap<String, AppOption>,
 }
@@ -41,6 +66,9 @@ fn default_true() -> bool {
 }
 fn default_ttl() -> i64 {
     10
+}
+fn default_auto_sync_interval() -> u64 {
+    300
 }
 fn default_device_id() -> String {
     if cfg!(target_os = "macos") {
@@ -96,6 +124,11 @@ impl Default for Config {
             auto_space_ttl_secs: default_ttl(),
             sync_dir: None,
             device_id: default_device_id(),
+            auto_sync_enabled: true,
+            auto_sync_interval_secs: default_auto_sync_interval(),
+            gdrive_client_id: None,
+            gdrive_client_secret: None,
+            updated_at: 0,
             app_options: default_app_options(),
         }
     }
@@ -115,12 +148,41 @@ impl Config {
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("config mkdir: {e}"))?;
+            fs::create_dir_all(parent).map_err(|e| format!("建立設定目錄失敗：{e}"))?;
         }
-        let s = serde_json::to_string_pretty(self).map_err(|e| format!("config json: {e}"))?;
+        let s = serde_json::to_string_pretty(self).map_err(|e| format!("序列化設定失敗：{e}"))?;
         let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, s).map_err(|e| format!("config write: {e}"))?;
-        fs::rename(&tmp, path).map_err(|e| format!("config rename: {e}"))
+        fs::write(&tmp, s).map_err(|e| format!("寫入設定失敗：{e}"))?;
+        fs::rename(&tmp, path).map_err(|e| format!("更新設定失敗：{e}"))
+    }
+
+    pub fn to_synced_prefs(&self) -> SyncedPrefs {
+        SyncedPrefs {
+            page_size: self.page_size,
+            emoji_enabled: self.emoji_enabled,
+            prediction_enabled: self.prediction_enabled,
+            hk_variants_enabled: self.hk_variants_enabled,
+            shift_switch: self.shift_switch,
+            auto_space_ttl_secs: self.auto_space_ttl_secs,
+            app_options: self.app_options.clone(),
+            updated_at: self.updated_at,
+        }
+    }
+
+    /// Apply synced preferences if remote timestamp is newer than local.
+    pub fn apply_synced_prefs(&mut self, remote: &SyncedPrefs) -> bool {
+        if remote.updated_at <= self.updated_at {
+            return false;
+        }
+        self.page_size = remote.page_size.clamp(5, 8);
+        self.emoji_enabled = remote.emoji_enabled;
+        self.prediction_enabled = remote.prediction_enabled;
+        self.hk_variants_enabled = remote.hk_variants_enabled;
+        self.shift_switch = remote.shift_switch;
+        self.auto_space_ttl_secs = remote.auto_space_ttl_secs.clamp(3, 30);
+        self.app_options = remote.app_options.clone();
+        self.updated_at = remote.updated_at;
+        true
     }
 
     pub fn default_ascii_for_app(&self, app_id: &str) -> bool {

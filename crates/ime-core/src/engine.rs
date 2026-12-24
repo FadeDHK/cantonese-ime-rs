@@ -1,8 +1,10 @@
 //! Stateful cross-platform Cantonese + English IME engine (`Engine`).
 
 use crate::config::Config;
+use crate::custom_words::CustomWords;
 use crate::dict::{has_cjk, is_emoji_or_symbol_only, CompiledBundle};
 use crate::english::lookup_english;
+use crate::gdrive::{self, GDriveStatus, SyncSummary};
 use crate::predict::predict_next;
 use crate::segmenter::{lookup_cantonese, CantMatchKind};
 use crate::shortcuts::{is_calc_input, lookup_shortcuts, ShortcutPriority};
@@ -137,6 +139,7 @@ pub struct Engine {
     bundle: Arc<CompiledBundle>,
     pub config: Config,
     pub userdb: UserDb,
+    pub custom_words: CustomWords,
     user_dir: Option<PathBuf>,
     current_app: String,
     apps: HashMap<String, AppSession>,
@@ -155,6 +158,7 @@ impl Engine {
             bundle,
             config,
             userdb,
+            custom_words: CustomWords::in_memory(),
             user_dir: None,
             current_app: "default".to_string(),
             apps: HashMap::new(),
@@ -170,6 +174,7 @@ impl Engine {
     }
 
     pub fn with_user_dir(mut self, dir: PathBuf) -> Self {
+        self.custom_words = CustomWords::load_or_create(dir.join("custom_words.json"));
         self.user_dir = Some(dir);
         self
     }
@@ -252,6 +257,20 @@ impl Engine {
         }
         if !self.config.prediction_enabled && self.is_prediction_menu {
             self.clear_composition();
+        }
+        if !self.input.is_empty() {
+            self.refresh_candidates();
+        }
+        self.make_response(EngineAction {
+            handled: false,
+            commit_text: None,
+        })
+    }
+
+    /// Reload `custom_words.json` from `user_dir` live.
+    pub fn reload_custom_words(&mut self) -> ActionResponse {
+        if let Some(dir) = &self.user_dir {
+            self.custom_words = CustomWords::load_or_create(dir.join("custom_words.json"));
         }
         if !self.input.is_empty() {
             self.refresh_candidates();
@@ -354,6 +373,7 @@ impl Engine {
             }
             _ => {}
         }
+        self.config.updated_at = self.now();
         if let Some(dir) = &self.user_dir {
             let _ = self.config.save_to(&dir.join("config.json"));
         }
@@ -365,9 +385,37 @@ impl Engine {
 
     pub fn sync_userdb(&mut self) -> Result<usize, String> {
         let Some(sync_dir) = self.config.sync_dir.clone() else {
-            return Err("sync_dir is not configured in config.json".to_string());
+            return Err("尚未設定同步資料夾。".to_string());
         };
         self.userdb.sync_with_dir(&sync_dir, &self.config.device_id)
+    }
+
+    /// Full sync (userdb + custom words + synced prefs) via Google Drive `appDataFolder` or `sync_dir`.
+    pub fn sync_all(&mut self) -> Result<SyncSummary, String> {
+        let _ = self.userdb.flush();
+        let res = gdrive::sync_all(
+            self.user_dir.as_deref(),
+            &mut self.config,
+            &mut self.userdb,
+            &mut self.custom_words,
+        );
+        if res.is_ok() && !self.input.is_empty() {
+            self.refresh_candidates();
+        }
+        res
+    }
+
+    pub fn gdrive_status(&self) -> GDriveStatus {
+        match &self.user_dir {
+            Some(dir) => gdrive::status(dir),
+            None => GDriveStatus::default(),
+        }
+    }
+
+    pub fn gdrive_logout(&mut self) {
+        if let Some(dir) = &self.user_dir {
+            gdrive::logout(dir);
+        }
     }
 
     pub fn state(&self) -> CompositionState {
@@ -1210,8 +1258,34 @@ impl Engine {
             }
         }
 
-        // 5. High-priority custom phrases (`m`, `tst`, `cwb`, `ssp`, `ft`, `wfh`, `asap`, `dllm`)
+        // 5. High-priority user custom words + built-in custom phrases (`m`, `tst`, `cwb`, `ssp`, `ft`, `wfh`, `asap`, `dllm`)
         let raw_lower = raw.to_lowercase();
+        for (txt, _w) in self.custom_words.lookup(&raw_lower) {
+            let is_en = !has_cjk(txt) && txt.chars().any(|c| c.is_ascii_alphabetic());
+            let out_txt = if is_en && space_armed && !txt.starts_with(' ') {
+                format!(" {txt}")
+            } else if apply_hk && has_cjk(txt) {
+                self.bundle.convert_hk_variants(txt)
+            } else {
+                txt.clone()
+            };
+            self.push_with_emoji(
+                &mut out,
+                &mut seen,
+                InternalCand {
+                    text: out_txt,
+                    comment: String::new(),
+                    learn_code: String::new(),
+                    preedit: raw.clone(),
+                    consumed_len: raw.len(),
+                    is_english: is_en,
+                    is_emoji: false,
+                    is_prediction: false,
+                },
+                &mut real_idx,
+                &mut emoji_total,
+            );
+        }
         if let Some(cps) = self.bundle.custom_phrases.get(&raw_lower) {
             for (txt, _w) in cps {
                 let is_en = !has_cjk(txt) && txt.chars().any(|c| c.is_ascii_alphabetic());

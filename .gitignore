@@ -8,7 +8,9 @@ dist/
 .DS_Store
 *.tmp
 
-# Local user data & personal configs (sync via iCloud/OneDrive instead)
+# Local user data, credentials & personal configs (sync via Google Drive instead)
 userdb.json
 *.userdb.json
 config.json
+custom_words.json
+gdrive_token.json

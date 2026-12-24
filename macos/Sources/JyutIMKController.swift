@@ -229,7 +229,7 @@ final class JyutIMKController: IMKInputController {
         let menu = NSMenu(title: "JyutIME")
         let state = RustEngine.shared.getState()?.state
 
-        let modeTitle = (state?.ascii_mode == true) ? "切換到粵語 (Shift)" : "切換到英文 (Shift)"
+        let modeTitle = (state?.ascii_mode == true) ? "切換至粵語 (Shift)" : "切換至英文 (Shift)"
         menu.addItem(withTitle: modeTitle, action: #selector(toggleAscii), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
 
@@ -246,7 +246,7 @@ final class JyutIMKController: IMKInputController {
         menu.addItem(hkItem)
 
         menu.addItem(NSMenuItem.separator())
-        menu.addItem(withTitle: "同步個人詞庫 (Win/Mac)", action: #selector(syncUserDb), keyEquivalent: "")
+        menu.addItem(withTitle: "立即同步", action: #selector(syncUserDb), keyEquivalent: "")
         menu.addItem(withTitle: "設定…", action: #selector(openSettings), keyEquivalent: ",")
         return menu
     }
@@ -278,12 +278,14 @@ final class JyutIMKController: IMKInputController {
     }
 
     @objc private func syncUserDb() {
-        let n = RustEngine.shared.syncUserDb()
-        if n < 0 {
-            let alert = NSAlert()
-            alert.messageText = "尚未設定同步資料夾"
-            alert.informativeText = "請喺 ~/Library/Application Support/JyutIME/config.json 設定 sync_dir（例如 iCloud Drive 資料夾）。"
-            alert.runModal()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let summary = RustEngine.shared.syncAll()
+            DispatchQueue.main.async {
+                let alert = NSAlert()
+                alert.messageText = summary.ok ? "同步完成" : "同步失敗"
+                alert.informativeText = summary.message
+                alert.runModal()
+            }
         }
     }
 }

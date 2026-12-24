@@ -10,4 +10,5 @@ crate-type = ["staticlib", "cdylib"]
 
 [dependencies]
 ime-core = { path = "../ime-core" }
+serde = "1"
 serde_json = "1"
