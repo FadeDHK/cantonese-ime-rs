@@ -8,6 +8,8 @@ mod guids;
 #[cfg(target_os = "windows")]
 mod keys;
 #[cfg(target_os = "windows")]
+mod langbar;
+#[cfg(target_os = "windows")]
 mod tsf;
 #[cfg(target_os = "windows")]
 mod ui;
@@ -32,11 +34,22 @@ mod win_entry {
     };
     use windows::Win32::UI::TextServices::{
         CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, ITfCategoryMgr,
-        ITfInputProcessorProfileMgr, GUID_TFCAT_TIP_KEYBOARD,
+        ITfInputProcessorProfileMgr, GUID_TFCAT_TIPCAP_COMLESS,
+        GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+        GUID_TFCAT_TIPCAP_SECUREMODE, GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+        GUID_TFCAT_TIPCAP_UIELEMENTENABLED, GUID_TFCAT_TIP_KEYBOARD,
     };
 
     static HINSTANCE_GLOBAL: AtomicIsize = AtomicIsize::new(0);
     static LOCK_COUNT: AtomicI32 = AtomicI32::new(0);
+
+    pub(crate) fn dll_add_ref() {
+        LOCK_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn dll_release() {
+        LOCK_COUNT.fetch_sub(1, Ordering::Relaxed);
+    }
 
     #[implement(IClassFactory)]
     struct ClassFactory;
@@ -55,6 +68,7 @@ mod win_entry {
             let service = JyutTextService::new(hinst);
             let unk: windows::core::IUnknown = service.into();
             let hr = unsafe { unk.query(riid, ppvobject) };
+            crate::tsf::trace_log(&format!("ClassFactory::CreateInstance hr=0x{:08X}", hr.0 as u32));
             if hr.is_ok() {
                 Ok(())
             } else {
@@ -154,12 +168,18 @@ mod win_entry {
         if rclsid.is_null() || riid.is_null() || ppv.is_null() {
             return E_POINTER;
         }
+        crate::tsf::trace_log("DllGetClassObject called");
         unsafe {
             if *rclsid != CLSID_JYUTIME {
+                crate::tsf::trace_log("DllGetClassObject: CLASS_E_CLASSNOTAVAILABLE");
                 return CLASS_E_CLASSNOTAVAILABLE;
             }
             let factory: IClassFactory = ClassFactory.into();
-            factory.query(riid, ppv)
+            let hr = factory.query(riid, ppv);
+            if hr.is_err() {
+                crate::tsf::trace_log(&format!("DllGetClassObject: query failed hr=0x{:08X}", hr.0 as u32));
+            }
+            hr
         }
     }
 
@@ -215,7 +235,17 @@ mod win_entry {
                 None,
                 CLSCTX_INPROC_SERVER,
             ) {
-                let _ = cat.RegisterCategory(&CLSID_JYUTIME, &GUID_TFCAT_TIP_KEYBOARD, &CLSID_JYUTIME);
+                for category in [
+                    GUID_TFCAT_TIP_KEYBOARD,
+                    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+                    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+                    GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+                    GUID_TFCAT_TIPCAP_COMLESS,
+                    GUID_TFCAT_TIPCAP_SECUREMODE,
+                    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+                ] {
+                    let _ = cat.RegisterCategory(&CLSID_JYUTIME, &category, &CLSID_JYUTIME);
+                }
             }
         }
         let _ = w!("ok");
@@ -237,8 +267,17 @@ mod win_entry {
                 None,
                 CLSCTX_INPROC_SERVER,
             ) {
-                let _ =
-                    cat.UnregisterCategory(&CLSID_JYUTIME, &GUID_TFCAT_TIP_KEYBOARD, &CLSID_JYUTIME);
+                for category in [
+                    GUID_TFCAT_TIP_KEYBOARD,
+                    GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT,
+                    GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
+                    GUID_TFCAT_TIPCAP_UIELEMENTENABLED,
+                    GUID_TFCAT_TIPCAP_COMLESS,
+                    GUID_TFCAT_TIPCAP_SECUREMODE,
+                    GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+                ] {
+                    let _ = cat.UnregisterCategory(&CLSID_JYUTIME, &category, &CLSID_JYUTIME);
+                }
             }
             let clsid_key = to_wide(&format!("CLSID\\{}", guid_str(&CLSID_JYUTIME)));
             let _ = RegDeleteTreeW(HKEY_CLASSES_ROOT, PCWSTR(clsid_key.as_ptr()));

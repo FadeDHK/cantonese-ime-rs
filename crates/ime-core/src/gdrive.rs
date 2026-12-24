@@ -148,7 +148,9 @@ fn open_browser(url: &str) {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+        let _ = Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {

@@ -1,0 +1,262 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[cfg(not(target_os = "windows"))]
+fn main() {}
+
+#[cfg(target_os = "windows")]
+fn main() {
+    win_tray::run();
+}
+
+#[cfg(target_os = "windows")]
+mod win_tray {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
+        NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
+        GetCursorPos, GetMessageW, LoadImageW, PostQuitMessage, RegisterClassExW,
+        RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, TrackPopupMenuEx,
+        TranslateMessage, HICON, IMAGE_ICON, LR_SHARED, MF_SEPARATOR, MF_STRING, MSG,
+        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WNDCLASSEXW,
+    };
+
+    const WM_TRAYICON: u32 = 0x8000 + 42;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_CONTEXTMENU: u32 = 0x007B;
+    const NIN_SELECT: u32 = 0x0400;
+    const NIN_KEYSELECT: u32 = 0x0401;
+
+    const CMD_SETTINGS: usize = 1001;
+    const CMD_DEPLOY: usize = 1002;
+    const CMD_OPEN_DIR: usize = 1003;
+    const CMD_EXIT: usize = 1004;
+
+    static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+    fn module_dir() -> PathBuf {
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetModuleFileNameW(HINSTANCE::default(), &mut buf) } as usize;
+        let path = String::from_utf16_lossy(&buf[..len]);
+        PathBuf::from(path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn user_dir() -> PathBuf {
+        std::env::var_os("APPDATA")
+            .map(|p| PathBuf::from(p).join("JyutIME"))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn open_settings() {
+        let dir = module_dir();
+        let exe = dir.join("jyutime-settings.exe");
+        if exe.is_file() {
+            let _ = std::process::Command::new(&exe).current_dir(&dir).spawn();
+        }
+    }
+
+    fn open_user_dir() {
+        let dir = user_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+    }
+
+    fn redeploy_now() {
+        let dir = user_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let stamp = dir.join("deploy.stamp");
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let _ = std::fs::write(stamp, ts.to_string());
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", "ctfmon.exe"])
+            .output();
+        let _ = std::process::Command::new(r"C:\Windows\System32\ctfmon.exe").spawn();
+    }
+
+    fn add_tray_icon(hwnd: HWND, hinst: HINSTANCE) {
+        unsafe {
+            let hicon = LoadImageW(
+                hinst,
+                PCWSTR(1usize as *const u16),
+                IMAGE_ICON,
+                32,
+                32,
+                LR_SHARED,
+            )
+            .map(|h| HICON(h.0))
+            .unwrap_or_default();
+
+            let mut nid = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+                uCallbackMessage: WM_TRAYICON,
+                hIcon: hicon,
+                ..Default::default()
+            };
+            let tip: Vec<u16> = "JyutIME 粵拼（左鍵開啟設定，右鍵選單）".encode_utf16().collect();
+            let n = tip.len().min(nid.szTip.len() - 1);
+            nid.szTip[..n].copy_from_slice(&tip[..n]);
+
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        }
+    }
+
+    fn remove_tray_icon(hwnd: HWND) {
+        unsafe {
+            let nid = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        }
+    }
+
+    fn show_context_menu(hwnd: HWND) {
+        unsafe {
+            let Ok(hmenu) = CreatePopupMenu() else {
+                return;
+            };
+            let add = |id: usize, text: &str| {
+                let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = AppendMenuW(hmenu, MF_STRING, id, PCWSTR(w.as_ptr()));
+            };
+            add(CMD_SETTINGS, "開啟 JyutIME 設定…");
+            add(CMD_DEPLOY, "重新部署 JyutIME (熱重載詞庫與設定)");
+            add(CMD_OPEN_DIR, "開啟設定資料夾");
+            let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+            add(CMD_EXIT, "退出托盤圖示");
+            let _ = SetMenuDefaultItem(hmenu, CMD_SETTINGS as u32, 0);
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenuEx(
+                hmenu,
+                (TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_BOTTOMALIGN).0,
+                pt.x,
+                pt.y,
+                hwnd,
+                None,
+            );
+            let _ = DestroyMenu(hmenu);
+
+            match cmd.0 as usize {
+                CMD_SETTINGS => open_settings(),
+                CMD_DEPLOY => redeploy_now(),
+                CMD_OPEN_DIR => open_user_dir(),
+                CMD_EXIT => {
+                    remove_tray_icon(hwnd);
+                    PostQuitMessage(0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+        if tb_msg != 0 && msg == tb_msg {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            add_tray_icon(hwnd, HINSTANCE(hinst.0));
+            return LRESULT(0);
+        }
+
+        if msg == WM_TRAYICON {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            match event {
+                WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => open_settings(),
+                WM_RBUTTONUP | WM_CONTEXTMENU => show_context_menu(hwnd),
+                _ => {}
+            }
+            return LRESULT(0);
+        }
+
+        if msg == WM_DESTROY {
+            remove_tray_icon(hwnd);
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    pub fn run() {
+        unsafe {
+            let _mutex = CreateMutexW(None, false, w!("Local\\JyutIME_Tray_Mutex"));
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                return;
+            }
+
+            let hmod = GetModuleHandleW(None).unwrap_or_default();
+            let hinst = HINSTANCE(hmod.0);
+            let tb_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            TASKBAR_CREATED_MSG.store(tb_msg, Ordering::Relaxed);
+
+            let class_name = w!("JyutIMETrayWindow");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let hwnd = CreateWindowExW(
+                Default::default(),
+                class_name,
+                w!("JyutIME Tray"),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND::default(),
+                None,
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+
+            if hwnd.0.is_null() {
+                return;
+            }
+            add_tray_icon(hwnd, hinst);
+
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = &raw const _mutex as *const c_void;
+        }
+    }
+}

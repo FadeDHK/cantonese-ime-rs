@@ -1,0 +1,28 @@
+[package]
+name = "ime-win-settings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "jyutime-settings"
+path = "src/main.rs"
+
+[dependencies]
+ime-core = { path = "../ime-core" }
+chrono = { version = "0.4", features = ["clock"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+] }

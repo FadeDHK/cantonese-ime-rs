@@ -2,9 +2,9 @@
 //! single-letter initial lookup, and abbrev lookup.
 
 use crate::dict::{has_cjk, CompactPhrase, CompiledBundle};
-use crate::predict::bigram_transition_bonus;
+use crate::predict::{bigram_transition_bonus, is_mandarin_pred};
 use crate::userdb::UserDb;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CantMatchKind {
@@ -170,6 +170,20 @@ pub fn lookup_cantonese(
                 });
             }
         }
+    }
+
+    // 1b. Bigram-guided 2-char phrase recovery (catches missing high-frequency pairs like `yaufaa` -> `優化`)
+    if has_full_paths && input_len >= 3 {
+        recover_bigram_2char_phrases(
+            bundle,
+            userdb,
+            &paths.full,
+            prev_commit,
+            now_epoch,
+            raw_len,
+            &mut seen_exact,
+            &mut out,
+        );
     }
 
     // 2. Upgraded 1–4 syllable bigram-weighted Viterbi sentence builder
@@ -552,6 +566,119 @@ fn build_explicit_paths<'a>(bundle: &'a CompiledBundle, s: &'a str) -> BeamResul
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn recover_bigram_2char_phrases(
+    bundle: &CompiledBundle,
+    userdb: &UserDb,
+    paths: &[BeamPath<'_>],
+    prev_commit: Option<&str>,
+    now_epoch: i64,
+    raw_len: usize,
+    seen_exact: &mut HashSet<String>,
+    out: &mut Vec<CantMatch>,
+) {
+    let mut checked_pairs: Vec<(&str, &str)> = Vec::with_capacity(2);
+    for path in paths {
+        if path.canon.len() != 2 {
+            continue;
+        }
+        let s1 = path.canon[0];
+        let s2 = path.canon[1];
+        if checked_pairs.contains(&(s1, s2)) {
+            continue;
+        }
+        checked_pairs.push((s1, s2));
+        if checked_pairs.len() > 3 {
+            break;
+        }
+        let t1 = path.tones[0];
+        let t2 = path.tones[1];
+        let is_fuzzy_ee_multi = path.fuzzy_ee_count > 0;
+        let code = format!("{s1} {s2}");
+        // Skip expensive bigram expansion if a strong dictionary phrase already exists for this exact code
+        let exact_r = bundle.exact_phrase_range(&code);
+        if !exact_r.is_empty() && bundle.read_phrase(exact_r.start).weight >= 5_000 {
+            continue;
+        }
+        let preedit = path.preedit();
+
+        let mut c1_list: Vec<(&str, u32)> = Vec::with_capacity(32);
+        for pi in bundle.exact_phrase_range(s1) {
+            let p = bundle.read_phrase(pi);
+            if !p.is_pure_cjk() || (t1 != 0 && p.tone_at(0) != t1) {
+                continue;
+            }
+            let txt = bundle.phrase_text(&p);
+            if txt.chars().count() == 1 {
+                c1_list.push((txt, p.weight));
+                if c1_list.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        if c1_list.is_empty() {
+            continue;
+        }
+
+        let mut c2_map: Vec<(&str, u32)> = Vec::with_capacity(32);
+        for pi in bundle.exact_phrase_range(s2) {
+            let p = bundle.read_phrase(pi);
+            if !p.is_pure_cjk() || (t2 != 0 && p.tone_at(0) != t2) {
+                continue;
+            }
+            let txt = bundle.phrase_text(&p);
+            if txt.chars().count() == 1 {
+                c2_map.push((txt, p.weight));
+                if c2_map.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        if c2_map.is_empty() {
+            continue;
+        }
+
+        let mut emit_pair = |c1: &str, w1: u32, tail: &str, pred_bonus: u64| {
+            if is_mandarin_pred(tail) || tail.chars().count() != 1 {
+                return;
+            }
+            let Some(&(_, w2)) = c2_map.iter().find(|&&(t, _)| t == tail) else {
+                return;
+            };
+            let word = format!("{c1}{tail}");
+            if seen_exact.contains(&word) {
+                return;
+            }
+            seen_exact.insert(word.clone());
+            let uboost = userdb.boost(&code, &word, now_epoch);
+            let cbonus = context_score_bonus(bundle, userdb, prev_commit, &word, now_epoch);
+            let mut score = (w1.min(w2) as u64) + pred_bonus + uboost + cbonus;
+            if is_fuzzy_ee_multi && score > 50 {
+                score = score.saturating_sub(50);
+            }
+            out.push(CantMatch {
+                text: word,
+                code: code.clone(),
+                preedit: preedit.clone(),
+                kind: CantMatchKind::Phrase,
+                score,
+                is_fuzzy_ee_multi,
+                is_high_confidence_sent: false,
+                matched_len: raw_len,
+            });
+        };
+
+        for &(c1, w1) in &c1_list {
+            for (rank, tail) in bundle.hk_predict_iter(c1).take(4).enumerate() {
+                emit_pair(c1, w1, tail, 24_000u64.saturating_sub(rank as u64 * 3_000));
+            }
+            for (rank, tail) in bundle.bigram_predict_iter(c1).take(4).enumerate() {
+                emit_pair(c1, w1, tail, 16_000u64.saturating_sub(rank as u64 * 3_000));
+            }
+        }
+    }
+}
+
 struct SentResult {
     text: String,
     code: String,
@@ -574,18 +701,30 @@ struct ViterbiState {
 }
 
 #[inline]
-fn find_best_pure_cjk(
-    bundle: &CompiledBundle,
+fn find_best_pure_cjk<'a>(
+    bundle: &'a CompiledBundle,
     code: &str,
     req_tones: &[u8],
+    cache: &mut HashMap<(String, [u8; 4]), Option<CompactPhrase>>,
 ) -> Option<CompactPhrase> {
+    let mut key_tones = [0u8; 4];
+    for (i, &t) in req_tones.iter().take(4).enumerate() {
+        key_tones[i] = t;
+    }
+    let key = (code.to_string(), key_tones);
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
+    }
+    let mut found = None;
     for pi in bundle.exact_phrase_range(code) {
         let p = bundle.read_phrase(pi);
         if p.is_pure_cjk() && tone_match_bonus_compact(req_tones, &p).is_some() {
-            return Some(p);
+            found = Some(p);
+            break;
         }
     }
-    None
+    cache.insert(key, found);
+    found
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -593,6 +732,7 @@ fn try_relax(
     dp: &mut [Option<ViterbiState>],
     bundle: &CompiledBundle,
     userdb: &UserDb,
+    cache: &mut HashMap<(String, [u8; 4]), Option<CompactPhrase>>,
     base: &ViterbiState,
     end_pos: usize,
     code_span: &str,
@@ -602,7 +742,7 @@ fn try_relax(
     cohesion: f64,
     now_epoch: i64,
 ) {
-    let Some(best) = find_best_pure_cjk(bundle, code_span, req_tones) else {
+    let Some(best) = find_best_pure_cjk(bundle, code_span, req_tones, cache) else {
         return;
     };
     let tok_text = bundle.phrase_text(&best);
@@ -670,6 +810,7 @@ fn build_viterbi_sentence(
 
     let mut code_buf = String::with_capacity(40);
     let mut pre_buf = String::with_capacity(40);
+    let mut cjk_cache: HashMap<(String, [u8; 4]), Option<CompactPhrase>> = HashMap::with_capacity(64);
 
     for i in 0..n {
         let Some(base) = dp[i].clone() else {
@@ -685,6 +826,7 @@ fn build_viterbi_sentence(
                 &mut dp,
                 bundle,
                 userdb,
+                &mut cjk_cache,
                 &base,
                 e1.end,
                 e1.canon,
@@ -720,6 +862,7 @@ fn build_viterbi_sentence(
                     &mut dp,
                     bundle,
                     userdb,
+                    &mut cjk_cache,
                     &base,
                     e2.end,
                     &code_buf,
@@ -754,6 +897,7 @@ fn build_viterbi_sentence(
                         &mut dp,
                         bundle,
                         userdb,
+                        &mut cjk_cache,
                         &base,
                         e3.end,
                         &code_buf,
@@ -786,6 +930,7 @@ fn build_viterbi_sentence(
                             &mut dp,
                             bundle,
                             userdb,
+                            &mut cjk_cache,
                             &base,
                             e4.end,
                             &code_buf,

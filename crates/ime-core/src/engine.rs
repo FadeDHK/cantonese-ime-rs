@@ -284,6 +284,14 @@ impl Engine {
         })
     }
 
+    /// Hot-swap the compiled dictionary bundle (`jyutime.dat`) live while keeping `userdb`.
+    pub fn reload_dictionary(&mut self, bundle: Arc<CompiledBundle>) {
+        self.bundle = bundle;
+        if !self.input.is_empty() {
+            self.refresh_candidates();
+        }
+    }
+
     /// Commit raw uncommitted input (e.g. on macOS `commitComposition` blur/click-away).
     pub fn commit_raw(&mut self) -> ActionResponse {
         let commit_text = if !self.input.is_empty() {

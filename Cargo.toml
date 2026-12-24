@@ -6,10 +6,12 @@ members = [
     "crates/ime-ffi",
     "crates/ime-cli",
     "crates/ime-win",
+    "crates/ime-win-settings",
+    "crates/ime-win-tray",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 

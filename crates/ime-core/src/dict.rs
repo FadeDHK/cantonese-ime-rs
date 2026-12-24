@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 use std::io::Read;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
@@ -135,6 +135,12 @@ pub struct SylTargetRef<'a> {
 enum BackingBytes {
     #[cfg(unix)]
     Mmap { ptr: *mut u8, len: usize },
+    #[cfg(windows)]
+    WinMmap {
+        ptr: *const u8,
+        len: usize,
+        mapping: isize,
+    },
     Owned(Vec<u8>),
 }
 
@@ -147,8 +153,66 @@ impl BackingBytes {
         match self {
             #[cfg(unix)]
             BackingBytes::Mmap { ptr, len } => unsafe { std::slice::from_raw_parts(*ptr, *len) },
+            #[cfg(windows)]
+            BackingBytes::WinMmap { ptr, len, .. } => unsafe {
+                std::slice::from_raw_parts(*ptr, *len)
+            },
             BackingBytes::Owned(v) => v.as_slice(),
         }
+    }
+
+    #[cfg(windows)]
+    fn map_file_win(file: &File, len: usize) -> Result<Self, String> {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+
+        const PAGE_READONLY: u32 = 0x02;
+        const FILE_MAP_READ: u32 = 0x0004;
+
+        extern "system" {
+            fn CreateFileMappingW(
+                hfile: isize,
+                attrs: *const c_void,
+                protect: u32,
+                max_high: u32,
+                max_low: u32,
+                name: *const u16,
+            ) -> isize;
+            fn MapViewOfFile(
+                hmap: isize,
+                access: u32,
+                off_high: u32,
+                off_low: u32,
+                bytes: usize,
+            ) -> *const c_void;
+            fn UnmapViewOfFile(addr: *const c_void) -> i32;
+            fn CloseHandle(h: isize) -> i32;
+        }
+
+        let handle = file.as_raw_handle() as isize;
+        let mapping = unsafe {
+            CreateFileMappingW(handle, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null())
+        };
+        if mapping == 0 {
+            return Err(format!(
+                "CreateFileMappingW failed ({})",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let ptr = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
+        if ptr.is_null() {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                CloseHandle(mapping);
+            }
+            return Err(format!("MapViewOfFile failed ({err})"));
+        }
+        let _ = UnmapViewOfFile as unsafe extern "system" fn(*const c_void) -> i32;
+        Ok(BackingBytes::WinMmap {
+            ptr: ptr as *const u8,
+            len,
+            mapping,
+        })
     }
 
     #[cfg(unix)]
@@ -191,6 +255,18 @@ impl Drop for BackingBytes {
             }
             unsafe {
                 munmap(ptr as *mut c_void, len);
+            }
+        }
+        #[cfg(windows)]
+        if let BackingBytes::WinMmap { ptr, mapping, .. } = *self {
+            use std::ffi::c_void;
+            extern "system" {
+                fn UnmapViewOfFile(addr: *const c_void) -> i32;
+                fn CloseHandle(h: isize) -> i32;
+            }
+            unsafe {
+                UnmapViewOfFile(ptr as *const c_void);
+                CloseHandle(mapping);
             }
         }
     }
@@ -316,7 +392,9 @@ impl CompiledBundle {
         }
         #[cfg(unix)]
         let backing = BackingBytes::map_file(&file, file_len)?;
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let backing = BackingBytes::map_file_win(&file, file_len)?;
+        #[cfg(not(any(unix, windows)))]
         let backing = {
             let mut buf = Vec::with_capacity(file_len);
             file.read_to_end(&mut buf)

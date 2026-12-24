@@ -1,8 +1,8 @@
 use ime_core::{KeyCode, KeyEvent, Modifiers};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_HOME, VK_LEFT, VK_LSHIFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_RSHIFT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_LWIN, VK_RWIN,
+    GetAsyncKeyState, GetKeyboardState, ToUnicode, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 #[derive(Default)]
@@ -12,13 +12,16 @@ pub struct ShiftTapTracker {
 }
 
 impl ShiftTapTracker {
-    pub fn on_key_down(&mut self, vk: u16) {
-        if vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0 {
+    pub fn on_key_down(&mut self, vk: u16, is_repeat: bool) {
+        if is_shift_vk(vk) {
+            if is_repeat {
+                return;
+            }
             if !self.shift_down_only {
-                let other_mod = is_down(VK_CONTROL.0)
-                    || is_down(VK_MENU.0)
-                    || is_down(VK_LWIN.0)
-                    || is_down(VK_RWIN.0);
+                let other_mod = is_async_down(VK_CONTROL.0)
+                    || is_async_down(VK_MENU.0)
+                    || is_async_down(VK_LWIN.0)
+                    || is_async_down(VK_RWIN.0);
                 self.shift_down_only = !other_mod;
                 self.shift_down_at = if self.shift_down_only {
                     Some(std::time::Instant::now())
@@ -32,39 +35,45 @@ impl ShiftTapTracker {
         }
     }
 
-    /// Returns true if releasing `vk` would complete a quick pure Shift tap (< 350ms).
-    pub fn would_fire_on_key_up(&self, vk: u16) -> bool {
-        if !(vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0) || !self.shift_down_only {
-            return false;
-        }
-        self.shift_down_at
-            .is_some_and(|t| t.elapsed().as_millis() < 350)
-    }
-
-    /// Returns true if a quick pure Left/Right Shift tap (< 350ms) just completed.
+    /// Returns true if a quick pure Left/Right Shift tap (< 450ms) just completed.
     pub fn on_key_up(&mut self, vk: u16) -> bool {
-        if vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0 {
-            let fired = self.would_fire_on_key_up(vk);
+        if is_shift_vk(vk) {
+            let other_mod = is_async_down(VK_CONTROL.0)
+                || is_async_down(VK_MENU.0)
+                || is_async_down(VK_LWIN.0)
+                || is_async_down(VK_RWIN.0);
+            let fired = !other_mod
+                && self.shift_down_only
+                && self
+                    .shift_down_at
+                    .is_some_and(|t| t.elapsed().as_millis() < 450);
             self.shift_down_only = false;
             self.shift_down_at = None;
             fired
         } else {
+            self.shift_down_only = false;
+            self.shift_down_at = None;
             false
         }
     }
 }
 
 #[inline]
-fn is_down(vk: u16) -> bool {
-    unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
+pub fn is_shift_vk(vk: u16) -> bool {
+    vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0
+}
+
+#[inline]
+fn is_async_down(vk: u16) -> bool {
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
 
 pub fn current_modifiers() -> Modifiers {
     Modifiers {
-        shift: is_down(VK_SHIFT.0) || is_down(VK_LSHIFT.0) || is_down(VK_RSHIFT.0),
-        ctrl: is_down(VK_CONTROL.0),
-        alt: is_down(VK_MENU.0),
-        super_key: is_down(VK_LWIN.0) || is_down(VK_RWIN.0),
+        shift: is_async_down(VK_SHIFT.0) || is_async_down(VK_LSHIFT.0) || is_async_down(VK_RSHIFT.0),
+        ctrl: is_async_down(VK_CONTROL.0),
+        alt: is_async_down(VK_MENU.0),
+        super_key: is_async_down(VK_LWIN.0) || is_async_down(VK_RWIN.0),
     }
 }
 
@@ -113,7 +122,8 @@ fn vk_to_ascii(vk: u16, lparam: isize) -> Option<char> {
             return None;
         }
         let scancode = ((lparam >> 16) & 0xFF) as u32;
-        let written = ToUnicode(vk as u32, scancode, Some(&state), &mut buf, 0);
+        // Flag 0x4 (Win10+): do not modify kernel keyboard dead-key state
+        let written = ToUnicode(vk as u32, scancode, Some(&state), &mut buf, 4);
         if written == 1 {
             let ch = char::from_u32(buf[0] as u32)?;
             if ch.is_ascii() && !ch.is_ascii_control() {

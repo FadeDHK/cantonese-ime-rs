@@ -48,6 +48,9 @@ fn norm_hk_char(c: char) -> char {
 }
 
 pub fn normalize_hk_variants(s: &str) -> String {
+    if !s.chars().any(|c| norm_hk_char(c) != c) {
+        return String::new();
+    }
     s.chars().map(norm_hk_char).collect()
 }
 
@@ -75,12 +78,14 @@ fn resolve_key<'a>(bundle: &'a CompiledBundle, trimmed: &'a str, is_hk: bool) ->
     if has(trimmed) {
         return Some(trimmed.to_string());
     }
-    let lower = trimmed.to_lowercase();
-    if lower != trimmed && has(&lower) {
-        return Some(lower);
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower = trimmed.to_lowercase();
+        if has(&lower) {
+            return Some(lower);
+        }
     }
     let norm = normalize_hk_variants(trimmed);
-    if norm != trimmed && has(&norm) {
+    if !norm.is_empty() && has(&norm) {
         return Some(norm);
     }
     let last2 = last_n_chars(trimmed, 2);
@@ -89,7 +94,7 @@ fn resolve_key<'a>(bundle: &'a CompiledBundle, trimmed: &'a str, is_hk: bool) ->
             return Some(last2.to_string());
         }
         let norm2 = normalize_hk_variants(last2);
-        if norm2 != last2 && has(&norm2) {
+        if !norm2.is_empty() && has(&norm2) {
             return Some(norm2);
         }
     }
@@ -99,7 +104,7 @@ fn resolve_key<'a>(bundle: &'a CompiledBundle, trimmed: &'a str, is_hk: bool) ->
             return Some(last1.to_string());
         }
         let norm1 = normalize_hk_variants(last1);
-        if norm1 != last1 && has(&norm1) {
+        if !norm1.is_empty() && has(&norm1) {
             return Some(norm1);
         }
     }

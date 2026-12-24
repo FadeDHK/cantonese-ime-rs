@@ -24,19 +24,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build Windows TSF COM DLL
+      - name: Build Windows TSF COM DLL & apps
         env:
           JYUTIME_GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
           JYUTIME_GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
-        run: cargo build --release -p ime-win
+        run: cargo build --release -p ime-win -p ime-win-settings -p ime-win-tray
       - name: Package Windows bundle
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist-win | Out-Null
           Copy-Item target/release/jyutime_tsf.dll dist-win/
+          Copy-Item target/release/jyutime-settings.exe dist-win/
+          Copy-Item target/release/jyutime-tray.exe dist-win/
           if (Test-Path data/jyutime.dat) { Copy-Item data/jyutime.dat dist-win/ }
           Copy-Item windows/install_windows.ps1 dist-win/
           Copy-Item windows/uninstall_windows.ps1 dist-win/
+          Copy-Item windows/deploy_windows.ps1 dist-win/
           Compress-Archive -Path dist-win/* -DestinationPath JyutIME-Windows.zip -Force
       - name: Upload Windows build
         uses: actions/upload-artifact@v4
