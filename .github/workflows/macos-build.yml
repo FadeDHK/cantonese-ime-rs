@@ -1,0 +1,28 @@
+name: Build JyutIME (macOS)
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+jobs:
+  macos-build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build macOS JyutIME.app
+        if: hashFiles('data/jyutime.dat') != ''
+        env:
+          JYUTIME_GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          JYUTIME_GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+        run: bash macos/build_macos.sh
+      - name: Package macOS artifact
+        if: hashFiles('dist/JyutIME.app/Contents/MacOS/JyutIME') != ''
+        run: cd dist && zip -r JyutIME-macOS.zip JyutIME.app
+      - name: Upload macOS build
+        if: hashFiles('dist/JyutIME-macOS.zip') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: JyutIME-macOS
+          path: dist/JyutIME-macOS.zip
