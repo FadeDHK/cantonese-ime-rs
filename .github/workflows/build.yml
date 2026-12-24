@@ -14,7 +14,7 @@ jobs:
   rust-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Run Rust workspace tests
         run: cargo test --workspace --release
@@ -22,7 +22,7 @@ jobs:
   windows-tsf:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Windows TSF COM DLL & apps
         env:
@@ -42,7 +42,7 @@ jobs:
           Copy-Item windows/deploy_windows.ps1 dist-win/
           Compress-Archive -Path dist-win/* -DestinationPath JyutIME-Windows.zip -Force
       - name: Upload Windows build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: JyutIME-Windows
           path: JyutIME-Windows.zip

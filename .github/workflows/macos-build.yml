@@ -9,7 +9,7 @@ jobs:
   macos-build:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Build macOS JyutIME.app
         if: hashFiles('data/jyutime.dat') != ''
@@ -22,7 +22,7 @@ jobs:
         run: cd dist && zip -r JyutIME-macOS.zip JyutIME.app
       - name: Upload macOS build
         if: hashFiles('dist/JyutIME-macOS.zip') != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: JyutIME-macOS
           path: dist/JyutIME-macOS.zip

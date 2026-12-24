@@ -1,8 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(target_os = "windows")]
 mod model;
+#[cfg(target_os = "windows")]
 mod theme;
 
+#[cfg(not(target_os = "windows"))]
+fn main() {}
+
+#[cfg(target_os = "windows")]
+fn main() -> eframe::Result<()> {
+    win_settings::run()
+}
+
+#[cfg(target_os = "windows")]
+mod win_settings {
+use super::{model, theme};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, TextureHandle, Vec2};
 use ime_core::AppOption;
 use model::{resolve_app_display_name, Section, SettingsModel};
@@ -13,8 +26,7 @@ use theme::{
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
-fn main() -> eframe::Result<()> {
-    #[cfg(target_os = "windows")]
+pub fn run() -> eframe::Result<()> {
     let _instance_mutex = {
         use windows::core::{w, PCWSTR};
         use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -877,4 +889,5 @@ fn preview_pill(
                 ui.label(RichText::new(text).size(font_size).color(txt_fg));
             });
         });
+}
 }
