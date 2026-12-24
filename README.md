@@ -65,9 +65,9 @@
 
 <div align="center">
 
-| **10 MB** | **0.2 ms** | **28×** | **5.3×** |
+| **42.5 MB** | **0.2 ms** | **28×** | **5.3×** |
 | :---: | :---: | :---: | :---: |
-| Activity Monitor 記憶體 | `mmap` 冷啟動載入 | 熱機平均出詞加速 | 安裝體積縮減 |
+| 活躍使用記憶體（-47%） | `mmap` 冷啟動載入 | 熱機平均出詞加速 | 安裝體積縮減 |
 
 </div>
 
@@ -75,9 +75,12 @@
 | :--- | :---: | :---: | :---: |
 | 冷啟動載入時間 | 194.4 ms | 23.4 ms | **0.2 ms** *(warm 0.1 ms)* |
 | 熱機平均整詞／整句延遲 | 5,617 µs (5.62 ms) | 207 µs (0.21 ms) | **201 µs (0.20 ms)** |
-| **Activity Monitor 記憶體（`phys_footprint`）** | 44.0 MB | 80.8 MB | **10.0 MB** *(減少 88%)* |
-| CLI 峰值記憶體（`phys_footprint_peak`） | — | 40.3 MB | **2.84 MB** *(減少 93%)* |
+| **Activity Monitor 活躍使用（打字 + GUI）** | 44.0 MB | 80.8 MB | **42.5 MB** *(減少 47%)* |
+| Activity Monitor 剛啟動閒置 | — | — | **10.0 MB** *(zero-copy `mmap`)* |
+| CLI 純引擎峰值（`phys_footprint_peak`） | — | 40.3 MB | **2.84 MB** *(減少 93%)* |
 | 完整安裝體積（含 22.7 MB 詞庫） | ~155 MB (`Squirrel`) | 29 MB | **29 MB** *(`zip` 僅 12 MB)* |
+
+> 說明：`JYUTIME3` 詞庫本身已全數轉為唯讀 `mmap`（`Malloc Large` = `0 B`），核心引擎僅佔 **2.84 MB**；實際使用時 Activity Monitor 顯示之 **42.5 MB** 主要包含 macOS AppKit、SwiftUI 設定視窗、Liquid Glass 合成及字型快取（`Malloc Small` ~30 MB）。
 
 <details>
 <summary><b>查看逐項出詞延遲明細（13 組測試詞，熱機實測）</b></summary>
