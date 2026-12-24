@@ -278,7 +278,7 @@ private final class ClickablePillView: NSView {
     }
 }
 
-/// Compact frosted-glass toast (`粵` / `英`) shown briefly on Shift mode toggle.
+/// Compact frosted-glass toast (`JY` / `EN`) shown briefly on Shift mode toggle.
 final class ModeToastController {
     static let shared = ModeToastController()
 
@@ -288,7 +288,7 @@ final class ModeToastController {
     private var dismissWorkItem: DispatchWorkItem?
 
     private init() {
-        let size = NSSize(width: 40, height: 32)
+        let size = NSSize(width: 44, height: 32)
         panel = NSPanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -313,8 +313,8 @@ final class ModeToastController {
         effectView.layer?.borderWidth = 0.5
         effectView.layer?.borderColor = NSColor.separatorColor.cgColor
 
-        label = NSTextField(labelWithString: "粵")
-        label.font = NSFont(name: "PingFangHK-Semibold", size: 15) ?? NSFont.boldSystemFont(ofSize: 15)
+        label = NSTextField(labelWithString: "JY")
+        label.font = NSFont.systemFont(ofSize: 13, weight: .bold)
         label.textColor = .labelColor
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
@@ -329,10 +329,10 @@ final class ModeToastController {
 
     func show(ascii: Bool, anchorRect: NSRect) {
         dismissWorkItem?.cancel()
-        label.stringValue = ascii ? "英" : "粵"
+        label.stringValue = ascii ? "EN" : "JY"
         effectView.layer?.borderColor = NSColor.separatorColor.cgColor
 
-        let size = NSSize(width: 40, height: 32)
+        let size = NSSize(width: 44, height: 32)
         let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorRect.origin) })
             ?? NSScreen.main
         let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)

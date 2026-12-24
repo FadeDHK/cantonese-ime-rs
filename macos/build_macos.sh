@@ -29,22 +29,22 @@ done
 
 cat > "$RESOURCES/en.lproj/InfoPlist.strings" <<'EOF'
 "CFBundleName" = "JyutIME";
-"CFBundleDisplayName" = "JyutIME Cantonese";
+"CFBundleDisplayName" = "JyutIME";
 "org.jyutime.inputmethod.JyutIME" = "JyutIME";
-"org.jyutime.inputmethod.JyutIME.Cantonese" = "JyutIME - Cantonese";
+"org.jyutime.inputmethod.JyutIME.Cantonese" = "JyutIME";
 EOF
 
 cat > "$RESOURCES/zh-Hant.lproj/InfoPlist.strings" <<'EOF'
-"CFBundleName" = "JyutIME 粵拼";
-"CFBundleDisplayName" = "JyutIME 粵拼";
-"org.jyutime.inputmethod.JyutIME" = "JyutIME 粵拼";
-"org.jyutime.inputmethod.JyutIME.Cantonese" = "JyutIME 粵拼";
+"CFBundleName" = "JyutIME";
+"CFBundleDisplayName" = "JyutIME";
+"org.jyutime.inputmethod.JyutIME" = "JyutIME";
+"org.jyutime.inputmethod.JyutIME.Cantonese" = "JyutIME";
 EOF
 
 cp "$RESOURCES/zh-Hant.lproj/InfoPlist.strings" "$RESOURCES/zh_HK.lproj/InfoPlist.strings"
 
-# Generate native macOS template vector PDF icon (22x16 full-bleed rounded badge with transparent `粵` cutout)
-# Naming it `*Template.pdf` forces macOS AppKit / TextInputMenuAgent to always invert cleanly for dark/light/highlight.
+# Generate native macOS template vector PDF icon (22x16 full-bleed rounded badge with transparent `JY` cutout)
+# Matches Apple's native ABC input source badge proportions cleanly for dark/light/highlight states.
 swift -e '
 import AppKit
 import CoreGraphics
@@ -61,22 +61,49 @@ guard let ctx = CGContext(outURL as CFURL, mediaBox: &mediaBox, nil) else {
 
 ctx.beginPDFPage(nil)
 
-// Full-bleed rounded rectangle badge (exact same 22x16 proportions as Squirrel rime.pdf)
+// Full-bleed rounded rectangle badge (exact same 22x16 proportions as Apple ABC / Squirrel)
 let badgeRect = CGRect(x: 0.0, y: 0.0, width: pageW, height: pageH)
-let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: 3.2, cornerHeight: 3.2, transform: nil)
+let badgePath = CGPath(roundedRect: badgeRect, cornerWidth: 3.4, cornerHeight: 3.4, transform: nil)
 ctx.addPath(badgePath)
 
-// Build vector glyph path for `粵` centered inside the badge
-let ctFont = CTFontCreateWithName("PingFangHK-Semibold" as CFString, 12.2, nil)
-var chars: [UniChar] = Array("粵".utf16)
-var glyph: CGGlyph = 0
-if CTFontGetGlyphsForCharacters(ctFont, &chars, &glyph, 1),
-   let glyphPath = CTFontCreatePathForGlyph(ctFont, glyph, nil) {
-    let gb = glyphPath.boundingBoxOfPath
-    let tx = badgeRect.midX - gb.midX
-    let ty = badgeRect.midY - gb.midY
-    var t = CGAffineTransform(translationX: tx, y: ty)
-    if let centered = glyphPath.copy(using: &t) {
+// Build crisp bold geometric vector glyph paths for `JY` centered inside the badge
+let baseFont = NSFont.systemFont(ofSize: 10.6, weight: .bold)
+let ctFont: CTFont = {
+    if let desc = baseFont.fontDescriptor.withDesign(.rounded),
+       let rounded = NSFont(descriptor: desc, size: 10.6) {
+        return rounded as CTFont
+    }
+    return baseFont as CTFont
+}()
+
+let attrStr = NSAttributedString(string: "JY", attributes: [
+    NSAttributedString.Key(kCTFontAttributeName as String): ctFont,
+    NSAttributedString.Key(kCTKernAttributeName as String): NSNumber(value: -0.35),
+])
+let line = CTLineCreateWithAttributedString(attrStr)
+let combined = CGMutablePath()
+if let runs = CTLineGetGlyphRuns(line) as? [CTRun] {
+    for run in runs {
+        let count = CTRunGetGlyphCount(run)
+        var glyphs = [CGGlyph](repeating: 0, count: count)
+        var positions = [CGPoint](repeating: .zero, count: count)
+        CTRunGetGlyphs(run, CFRangeMake(0, count), &glyphs)
+        CTRunGetPositions(run, CFRangeMake(0, count), &positions)
+        for i in 0..<count {
+            if let gpath = CTFontCreatePathForGlyph(ctFont, glyphs[i], nil) {
+                let posT = CGAffineTransform(translationX: positions[i].x, y: positions[i].y)
+                combined.addPath(gpath, transform: posT)
+            }
+        }
+    }
+}
+let gb = combined.boundingBoxOfPath
+if !gb.isEmpty {
+    var centerT = CGAffineTransform(
+        translationX: badgeRect.midX - gb.midX,
+        y: badgeRect.midY - gb.midY
+    )
+    if let centered = combined.copy(using: &centerT) {
         ctx.addPath(centered)
     }
 }
@@ -117,15 +144,19 @@ if let pdfImg = NSImage(contentsOf: outURL) {
 }
 '
 
-# Generate clean Finder / System Settings app icon (`JyutIME.icns`)
+# Generate macOS App Icon (`JyutIME.icns`) directly from `assets/icon.png` with crisp HIG squircle mask
 ICONSET="$(mktemp -d)/JyutIME.iconset"
 mkdir -p "$ICONSET"
 swift -e '
 import AppKit
 import CoreGraphics
-import CoreText
 
+let srcURL = URL(fileURLWithPath: "'"$ROOT/assets/icon.png"'")
 let outDir = "'"$ICONSET"'"
+guard let srcImg = NSImage(contentsOf: srcURL) else {
+    fatalError("Missing assets/icon.png")
+}
+
 let sizes: [(Int, String)] = [
     (16, "icon_16x16.png"), (32, "icon_16x16@2x.png"),
     (32, "icon_32x32.png"), (64, "icon_32x32@2x.png"),
@@ -144,34 +175,14 @@ for (px, name) in sizes {
     let gctx = NSGraphicsContext(bitmapImageRep: rep)!
     NSGraphicsContext.current = gctx
     let ctx = gctx.cgContext
+    ctx.interpolationQuality = .high
     let pad = s * 0.08
     let rect = CGRect(x: pad, y: pad, width: s - pad * 2, height: s - pad * 2)
-    let r = s * 0.22
+    let r = rect.width * 0.225
     let path = CGPath(roundedRect: rect, cornerWidth: r, cornerHeight: r, transform: nil)
     ctx.addPath(path)
     ctx.clip()
-    let grad = CGGradient(
-        colorsSpace: CGColorSpaceCreateDeviceRGB(),
-        colors: [
-            CGColor(red: 0.08, green: 0.45, blue: 0.96, alpha: 1.0),
-            CGColor(red: 0.04, green: 0.27, blue: 0.72, alpha: 1.0),
-        ] as CFArray,
-        locations: [0.0, 1.0]
-    )!
-    ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: s), end: CGPoint(x: 0, y: 0), options: [])
-    let ctFont = CTFontCreateWithName("PingFangHK-Semibold" as CFString, s * 0.56, nil)
-    var chars: [UniChar] = Array("粵".utf16)
-    var glyph: CGGlyph = 0
-    if CTFontGetGlyphsForCharacters(ctFont, &chars, &glyph, 1),
-       let gpath = CTFontCreatePathForGlyph(ctFont, glyph, nil) {
-        let gb = gpath.boundingBoxOfPath
-        var t = CGAffineTransform(translationX: rect.midX - gb.midX, y: rect.midY - gb.midY)
-        if let centered = gpath.copy(using: &t) {
-            ctx.addPath(centered)
-            ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-            ctx.fillPath()
-        }
-    }
+    srcImg.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1.0)
     NSGraphicsContext.restoreGraphicsState()
     if let png = rep.representation(using: .png, properties: [:]) {
         try! png.write(to: URL(fileURLWithPath: outDir + "/" + name))

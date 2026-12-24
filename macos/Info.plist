@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_HK</string>
 	<key>CFBundleDisplayName</key>
-	<string>JyutIME 粵拼</string>
+	<string>JyutIME</string>
 	<key>CFBundleExecutable</key>
 	<string>JyutIME</string>
 	<key>CFBundleIconFile</key>
