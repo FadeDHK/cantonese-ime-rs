@@ -8,7 +8,7 @@
 
 <p>
   <a href="https://github.com/FadeDHK/cantonese-ime-rs/releases/latest"><img src="https://img.shields.io/github/v/release/FadeDHK/cantonese-ime-rs?style=flat-square&color=2563EB&label=Release" alt="Release" /></a>
-  <a href="https://github.com/FadeDHK/cantonese-ime-rs/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/FadeDHK/cantonese-ime-rs/build.yml?branch=main&style=flat-square&label=CI%20Build" alt="CI Build" /></a>
+  <a href="https://github.com/FadeDHK/cantonese-ime-rs/actions/workflows/build.yml"><img src="https://github.com/FadeDHK/cantonese-ime-rs/actions/workflows/build.yml/badge.svg?branch=main" alt="CI Build" /></a>
   <img src="https://img.shields.io/badge/Rust-2021-F97316?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
   <img src="https://img.shields.io/badge/Platform-macOS%2013%2B%20%7C%20Windows%2010%2F11-0F172A?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" alt="License" />
@@ -55,7 +55,7 @@
 | :--- | :--- |
 | **零連鎖港式粵拼容錯**<br>內建 55 條無連鎖反應容錯規則（支援 `shui`、`chut`、`heung`、`leung`、`sze`、`yee`、`gok`、`lei`、`o` 等香港習慣），杜絕 `zoo`/`yet`/`shy` 連鎖污染。 | **44 萬詞條緊湊平面詞庫**<br>採用 `JYUTIME2` 平面記憶體格式（22.9 MB），涵蓋標準粵拼、香港日常口語、31 個地名縮寫及 2.5 萬常用英文詞彙。 |
 | **上下文智能排序與聯想**<br>1–4 音節負對數機率 Viterbi 造句、O(1) 首字母預先索引、個人 Bigram 置頂聯想詞、近期頻率衰減及一鍵遺忘錯誤自學詞。 | **流暢粵英混打與網址連續輸入**<br>支援大小寫英文（`OK`、`API`、`iPhone`）、延遲英文自動空格、10 秒 TTL 智能標點與網址／版本號保留；短按 `Shift`（`< 350ms`）瞬切中英文。 |
-| **雙平台原生現代化介面**<br>macOS 原生毛玻璃橫／直排候選窗（13–24 pt 字體、懸停高亮、滾輪翻頁）及 SwiftUI 側邊欄設定；Windows 純 Rust TSF、GDI 雙緩衝無閃屏與系統主題色自適應。 | **無鎖 Google Drive 雲端同步**<br>OAuth 2.0 (PKCE) 一鍵瀏覽器登入，透過專用隱藏空間 `appDataFolder` 執行無鎖快照同步（零阻塞打字），同步詞頻、習慣、外觀偏好及自訂詞條。 |
+| **雙平台原生現代化介面**<br>macOS 原生 **Liquid Glass** 橫／直排候選窗（macOS 26+ `NSGlassEffectView` / 13–24 pt 字體、懸停高亮、滾輪翻頁）及 SwiftUI 側邊欄設定；Windows 純 Rust TSF、GDI 雙緩衝無閃屏與系統主題色自適應。 | **無鎖 Google Drive 雲端同步**<br>OAuth 2.0 (PKCE) 一鍵瀏覽器登入，透過專用隱藏空間 `appDataFolder` 執行無鎖快照同步（零阻塞打字），同步詞頻、習慣、外觀偏好及自訂詞條。 |
 
 ---
 

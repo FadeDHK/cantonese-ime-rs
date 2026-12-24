@@ -1,14 +1,16 @@
 import AppKit
 
-/// Native macOS frosted-glass candidate panel (`NSVisualEffectView` `.popover`)
-/// supporting horizontal & vertical layouts, dynamic font sizing, hover highlight,
-/// clickable pager buttons, page counter (`1/3`), and trackpad/mouse wheel paging.
+/// Native macOS candidate panel featuring real **Liquid Glass** (`NSGlassEffectView`) on macOS 26/27+
+/// with automatic `NSVisualEffectView` (`.popover`) fallback on macOS 13–25.
+/// Supports horizontal & vertical layouts, dynamic font sizing, hover highlight,
+/// clickable pager buttons, page counter (`1/N`), and trackpad/mouse wheel paging.
 final class CandidateWindowController {
     static let shared = CandidateWindowController()
     private static let maxSlots = 8
 
     private let panel: NSPanel
-    private let effectView: ScrollableEffectView
+    private let rootView: NSView
+    private let scrollContainer: ScrollableContainerView
     private let outerStack: NSStackView
     private let preeditRow: NSView
     private let preeditLabel: NSTextField
@@ -20,6 +22,7 @@ final class CandidateWindowController {
     private let pageLabel: NSTextField
     private let nextButton: ClickablePagerButton
     private var pillPool: [ClickablePillView] = []
+    private var legacyEffectView: NSVisualEffectView?
 
     var onSelectCandidate: ((String) -> Void)?
     var onPageChange: ((Bool) -> Void)?
@@ -37,7 +40,7 @@ final class CandidateWindowController {
         commentFont = NSFont(name: "PingFangHK-Regular", size: 12) ?? NSFont.systemFont(ofSize: 12)
 
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 200, height: 36),
+            contentRect: NSRect(x: 0, y: 0, width: 220, height: 42),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -49,16 +52,6 @@ final class CandidateWindowController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.hidesOnDeactivate = false
 
-        effectView = ScrollableEffectView(frame: .zero)
-        effectView.material = .popover
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
-        effectView.wantsLayer = true
-        effectView.layer?.cornerRadius = 10
-        effectView.layer?.masksToBounds = true
-        effectView.layer?.borderWidth = 0.5
-        effectView.layer?.borderColor = NSColor.separatorColor.cgColor
-
         preeditRow = NSView()
         preeditRow.translatesAutoresizingMaskIntoConstraints = false
         preeditLabel = NSTextField(labelWithString: "")
@@ -67,15 +60,15 @@ final class CandidateWindowController {
         preeditLabel.translatesAutoresizingMaskIntoConstraints = false
         preeditRow.addSubview(preeditLabel)
         NSLayoutConstraint.activate([
-            preeditLabel.leadingAnchor.constraint(equalTo: preeditRow.leadingAnchor, constant: 12),
-            preeditLabel.trailingAnchor.constraint(lessThanOrEqualTo: preeditRow.trailingAnchor, constant: -12),
-            preeditLabel.topAnchor.constraint(equalTo: preeditRow.topAnchor, constant: 5),
-            preeditLabel.bottomAnchor.constraint(equalTo: preeditRow.bottomAnchor, constant: -3),
+            preeditLabel.leadingAnchor.constraint(equalTo: preeditRow.leadingAnchor, constant: 14),
+            preeditLabel.trailingAnchor.constraint(lessThanOrEqualTo: preeditRow.trailingAnchor, constant: -14),
+            preeditLabel.topAnchor.constraint(equalTo: preeditRow.topAnchor, constant: 7),
+            preeditLabel.bottomAnchor.constraint(equalTo: preeditRow.bottomAnchor, constant: -4),
         ])
 
         divider = NSView()
         divider.wantsLayer = true
-        divider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
+        divider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
         divider.translatesAutoresizingMaskIntoConstraints = false
         divider.heightAnchor.constraint(equalToConstant: 0.5).isActive = true
 
@@ -95,7 +88,7 @@ final class CandidateWindowController {
         prevButton = ClickablePagerButton(symbol: "‹", font: labelFont)
         nextButton = ClickablePagerButton(symbol: "›", font: labelFont)
         pageLabel = NSTextField(labelWithString: "")
-        pageLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        pageLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
         pageLabel.textColor = .tertiaryLabelColor
         pageLabel.alignment = .center
 
@@ -109,7 +102,7 @@ final class CandidateWindowController {
         contentStack.orientation = .horizontal
         contentStack.alignment = .centerY
         contentStack.spacing = 6
-        contentStack.edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
+        contentStack.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
         contentStack.translatesAutoresizingMaskIntoConstraints = false
 
         outerStack = NSStackView(views: [preeditRow, divider, contentStack])
@@ -118,16 +111,49 @@ final class CandidateWindowController {
         outerStack.spacing = 0
         outerStack.translatesAutoresizingMaskIntoConstraints = false
 
-        effectView.addSubview(outerStack)
+        scrollContainer = ScrollableContainerView(frame: .zero)
+        scrollContainer.translatesAutoresizingMaskIntoConstraints = false
+        scrollContainer.addSubview(outerStack)
         NSLayoutConstraint.activate([
-            outerStack.leadingAnchor.constraint(equalTo: effectView.leadingAnchor),
-            outerStack.trailingAnchor.constraint(equalTo: effectView.trailingAnchor),
-            outerStack.topAnchor.constraint(equalTo: effectView.topAnchor),
-            outerStack.bottomAnchor.constraint(equalTo: effectView.bottomAnchor),
+            outerStack.leadingAnchor.constraint(equalTo: scrollContainer.leadingAnchor),
+            outerStack.trailingAnchor.constraint(equalTo: scrollContainer.trailingAnchor),
+            outerStack.topAnchor.constraint(equalTo: scrollContainer.topAnchor),
+            outerStack.bottomAnchor.constraint(equalTo: scrollContainer.bottomAnchor),
             divider.widthAnchor.constraint(equalTo: outerStack.widthAnchor),
         ])
 
-        panel.contentView = effectView
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: .zero)
+            glass.style = .regular
+            glass.cornerRadius = 15
+            glass.tintColor = nil
+            if #available(macOS 27.0, *) {
+                glass.effectIsInteractive = true
+            }
+            glass.contentView = scrollContainer
+            rootView = glass
+        } else {
+            let ev = NSVisualEffectView(frame: .zero)
+            ev.material = .popover
+            ev.blendingMode = .behindWindow
+            ev.state = .active
+            ev.wantsLayer = true
+            ev.layer?.cornerRadius = 12
+            ev.layer?.masksToBounds = true
+            ev.layer?.borderWidth = 0.5
+            ev.layer?.borderColor = NSColor.separatorColor.cgColor
+            ev.addSubview(scrollContainer)
+            NSLayoutConstraint.activate([
+                scrollContainer.leadingAnchor.constraint(equalTo: ev.leadingAnchor),
+                scrollContainer.trailingAnchor.constraint(equalTo: ev.trailingAnchor),
+                scrollContainer.topAnchor.constraint(equalTo: ev.topAnchor),
+                scrollContainer.bottomAnchor.constraint(equalTo: ev.bottomAnchor),
+            ])
+            legacyEffectView = ev
+            rootView = ev
+        }
+
+        panel.contentView = rootView
 
         for pill in pillPool {
             pill.onClick = { [weak self] key in
@@ -140,7 +166,7 @@ final class CandidateWindowController {
         nextButton.onClick = { [weak self] in
             self?.onPageChange?(true)
         }
-        effectView.onScrollPage = { [weak self] next in
+        scrollContainer.onScrollPage = { [weak self] next in
             self?.onPageChange?(next)
         }
     }
@@ -174,8 +200,14 @@ final class CandidateWindowController {
         ensureFonts(size: state.font_size)
         let isVertical = (state.candidate_layout == "vertical")
 
-        effectView.layer?.borderColor = NSColor.separatorColor.cgColor
-        divider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
+        divider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.35).cgColor
+        if #available(macOS 26.0, *) {
+            if let glass = rootView as? NSGlassEffectView {
+                glass.cornerRadius = isVertical ? 16 : 15
+            }
+        } else {
+            legacyEffectView?.layer?.borderColor = NSColor.separatorColor.cgColor
+        }
 
         if isVertical {
             candidatesStack.orientation = .vertical
@@ -184,7 +216,7 @@ final class CandidateWindowController {
             contentStack.orientation = .vertical
             contentStack.alignment = .leading
             contentStack.spacing = 4
-            contentStack.edgeInsets = NSEdgeInsets(top: 5, left: 6, bottom: 5, right: 6)
+            contentStack.edgeInsets = NSEdgeInsets(top: 6, left: 7, bottom: 7, right: 7)
         } else {
             candidatesStack.orientation = .horizontal
             candidatesStack.alignment = .centerY
@@ -192,7 +224,7 @@ final class CandidateWindowController {
             contentStack.orientation = .horizontal
             contentStack.alignment = .centerY
             contentStack.spacing = 6
-            contentStack.edgeInsets = NSEdgeInsets(top: 5, left: 8, bottom: 5, right: 8)
+            contentStack.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
         }
 
         if showPreedit {
@@ -243,7 +275,8 @@ final class CandidateWindowController {
                     highlighted: isHilited,
                     labelFont: labelFont,
                     mainFont: mainFont,
-                    commentFont: commentFont
+                    commentFont: commentFont,
+                    cornerRadius: isVertical ? 9 : 10
                 )
                 pill.isHidden = false
             } else {
@@ -251,10 +284,10 @@ final class CandidateWindowController {
             }
         }
 
-        effectView.layoutSubtreeIfNeeded()
-        var size = effectView.fittingSize
+        scrollContainer.layoutSubtreeIfNeeded()
+        var size = outerStack.fittingSize
         if isVertical {
-            size.width = max(size.width, 160)
+            size.width = max(size.width, 168)
         }
         let origin = clampedOrigin(anchor: anchorRect, size: size)
         panel.setFrame(NSRect(origin: origin, size: size), display: true)
@@ -266,9 +299,9 @@ final class CandidateWindowController {
             ?? NSScreen.main
         let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         var x = anchor.origin.x
-        var y = anchor.origin.y - size.height - 4
+        var y = anchor.origin.y - size.height - 5
         if y < vf.minY + 4 {
-            y = anchor.maxY + 4
+            y = anchor.maxY + 5
         }
         if x + size.width > vf.maxX - 4 {
             x = vf.maxX - size.width - 4
@@ -280,7 +313,7 @@ final class CandidateWindowController {
     }
 }
 
-private final class ScrollableEffectView: NSVisualEffectView {
+private final class ScrollableContainerView: NSView {
     var onScrollPage: ((Bool) -> Void)?
     private var lastScrollTime: TimeInterval = 0
 
@@ -311,13 +344,13 @@ private final class ClickablePagerButton: NSView {
         label.translatesAutoresizingMaskIntoConstraints = false
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 4
+        layer?.cornerRadius = 6
         addSubview(label)
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 1),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 5),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -5),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 2),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
         ])
     }
 
@@ -340,7 +373,7 @@ private final class ClickablePagerButton: NSView {
             layer?.backgroundColor = NSColor.clear.cgColor
         } else if isHovered {
             label.textColor = .labelColor
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.10).cgColor
         } else {
             label.textColor = .secondaryLabelColor
             layer?.backgroundColor = NSColor.clear.cgColor
@@ -390,13 +423,13 @@ private final class ClickablePillView: NSView {
         textField.translatesAutoresizingMaskIntoConstraints = false
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 6
+        layer?.cornerRadius = 10
         addSubview(textField)
         NSLayoutConstraint.activate([
-            textField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            textField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            textField.topAnchor.constraint(equalTo: topAnchor, constant: 2),
-            textField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
+            textField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            textField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            textField.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+            textField.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
         ])
     }
 
@@ -408,7 +441,7 @@ private final class ClickablePillView: NSView {
         if isHighlightedState {
             layer?.backgroundColor = NSColor.controlAccentColor.cgColor
         } else if isHovered {
-            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.09).cgColor
         } else {
             layer?.backgroundColor = NSColor.clear.cgColor
         }
@@ -419,15 +452,17 @@ private final class ClickablePillView: NSView {
         highlighted: Bool,
         labelFont: NSFont,
         mainFont: NSFont,
-        commentFont: NSFont
+        commentFont: NSFont,
+        cornerRadius: CGFloat
     ) {
         labelKey = item.label
+        layer?.cornerRadius = cornerRadius
         isHighlightedState = highlighted
         updateBackground()
 
         let attr = NSMutableAttributedString()
         let labelColor: NSColor = highlighted
-            ? NSColor.white.withAlphaComponent(0.85)
+            ? NSColor.white.withAlphaComponent(0.88)
             : .secondaryLabelColor
         let textColor: NSColor = highlighted ? .white : .labelColor
         let commentColor: NSColor = highlighted
@@ -479,17 +514,17 @@ private final class ClickablePillView: NSView {
     }
 }
 
-/// Compact frosted-glass toast (`JY` / `EN`) shown briefly on Shift mode toggle.
+/// Compact **Liquid Glass** toast pill (`JY` / `EN`) shown briefly on Shift mode toggle.
 final class ModeToastController {
     static let shared = ModeToastController()
 
     private let panel: NSPanel
-    private let effectView: NSVisualEffectView
     private let label: NSTextField
+    private var legacyEffectView: NSVisualEffectView?
     private var dismissWorkItem: DispatchWorkItem?
 
     private init() {
-        let size = NSSize(width: 44, height: 32)
+        let size = NSSize(width: 50, height: 34)
         panel = NSPanel(
             contentRect: NSRect(origin: .zero, size: size),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -504,36 +539,62 @@ final class ModeToastController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.hidesOnDeactivate = false
 
-        effectView = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        effectView.material = .popover
-        effectView.blendingMode = .behindWindow
-        effectView.state = .active
-        effectView.wantsLayer = true
-        effectView.layer?.cornerRadius = 8
-        effectView.layer?.masksToBounds = true
-        effectView.layer?.borderWidth = 0.5
-        effectView.layer?.borderColor = NSColor.separatorColor.cgColor
-
+        let holder = NSView(frame: NSRect(origin: .zero, size: size))
         label = NSTextField(labelWithString: "JY")
-        label.font = NSFont.systemFont(ofSize: 13, weight: .bold)
+        let baseFont = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+        if let desc = baseFont.fontDescriptor.withDesign(.rounded),
+           let rounded = NSFont(descriptor: desc, size: 13.5) {
+            label.font = rounded
+        } else {
+            label.font = baseFont
+        }
         label.textColor = .labelColor
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
 
-        effectView.addSubview(label)
+        holder.addSubview(label)
         NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: effectView.centerXAnchor),
-            label.centerYAnchor.constraint(equalTo: effectView.centerYAnchor),
+            label.centerXAnchor.constraint(equalTo: holder.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: holder.centerYAnchor),
         ])
-        panel.contentView = effectView
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: NSRect(origin: .zero, size: size))
+            glass.style = .regular
+            glass.cornerRadius = 17
+            glass.contentView = holder
+            panel.contentView = glass
+        } else {
+            let ev = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+            ev.material = .popover
+            ev.blendingMode = .behindWindow
+            ev.state = .active
+            ev.wantsLayer = true
+            ev.layer?.cornerRadius = 12
+            ev.layer?.masksToBounds = true
+            ev.layer?.borderWidth = 0.5
+            ev.layer?.borderColor = NSColor.separatorColor.cgColor
+            ev.addSubview(holder)
+            holder.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                holder.leadingAnchor.constraint(equalTo: ev.leadingAnchor),
+                holder.trailingAnchor.constraint(equalTo: ev.trailingAnchor),
+                holder.topAnchor.constraint(equalTo: ev.topAnchor),
+                holder.bottomAnchor.constraint(equalTo: ev.bottomAnchor),
+            ])
+            legacyEffectView = ev
+            panel.contentView = ev
+        }
     }
 
     func show(ascii: Bool, anchorRect: NSRect) {
         dismissWorkItem?.cancel()
         label.stringValue = ascii ? "EN" : "JY"
-        effectView.layer?.borderColor = NSColor.separatorColor.cgColor
+        if #unavailable(macOS 26.0) {
+            legacyEffectView?.layer?.borderColor = NSColor.separatorColor.cgColor
+        }
 
-        let size = NSSize(width: 44, height: 32)
+        let size = NSSize(width: 50, height: 34)
         let screen = NSScreen.screens.first(where: { $0.frame.contains(anchorRect.origin) })
             ?? NSScreen.main
         let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
@@ -550,13 +611,13 @@ final class ModeToastController {
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.22
+                ctx.duration = 0.24
                 self.panel.animator().alphaValue = 0.0
             }, completionHandler: { [weak self] in
                 self?.panel.orderOut(nil)
             })
         }
         dismissWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.58, execute: work)
     }
 }

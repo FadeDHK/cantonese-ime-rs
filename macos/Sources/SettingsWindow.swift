@@ -553,6 +553,86 @@ final class SettingsViewModel: ObservableObject {
     }
 }
 
+// MARK: - Liquid Glass View Helpers (macOS 26/27+ native with macOS 13–25 fallback)
+
+private extension View {
+    @ViewBuilder
+    func jyGlassCard(cornerRadius: CGFloat = 14) -> some View {
+        if #available(macOS 26.0, *) {
+            self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        } else {
+            self.background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .stroke(Color(nsColor: .separatorColor), lineWidth: 0.7)
+                    )
+            )
+        }
+    }
+
+    @ViewBuilder
+    func jyGlassNavSelected(_ selected: Bool) -> some View {
+        if #available(macOS 26.0, *) {
+            if selected {
+                self.glassEffect(
+                    .regular.tint(.accentColor.opacity(0.32)).interactive(),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+            } else {
+                self
+            }
+        } else {
+            self.background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(selected ? Color.accentColor.opacity(0.16) : Color.clear)
+            )
+        }
+    }
+
+    @ViewBuilder
+    func jyGlassProminentButton() -> some View {
+        if #available(macOS 26.0, *) {
+            self.buttonStyle(.glassProminent)
+        } else {
+            self.buttonStyle(.borderedProminent)
+        }
+    }
+
+    @ViewBuilder
+    func jyGlassSecondaryButton() -> some View {
+        if #available(macOS 26.0, *) {
+            self.buttonStyle(.glass)
+        } else {
+            self.buttonStyle(.bordered)
+        }
+    }
+
+    @ViewBuilder
+    func jyLiquidGlassBackdrop() -> some View {
+        if #available(macOS 26.0, *) {
+            self.background(
+                ZStack {
+                    Color(nsColor: .windowBackgroundColor).opacity(0.35)
+                    LinearGradient(
+                        colors: [
+                            Color.cyan.opacity(0.10),
+                            Color.clear,
+                            Color.indigo.opacity(0.10),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                }
+                .ignoresSafeArea()
+            )
+        } else {
+            self
+        }
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var vm: SettingsViewModel
 
@@ -565,13 +645,14 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 12) {
             sidebar
-            Divider()
             detailPane
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 720, height: 540)
+        .padding(12)
+        .frame(width: 740, height: 556)
+        .jyLiquidGlassBackdrop()
         .alert("確認清除所有學習紀錄？", isPresented: $vm.showClearConfirm) {
             Button("取消", role: .cancel) {}
             Button("清除紀錄", role: .destructive) {
@@ -598,7 +679,7 @@ struct SettingsView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.top, 14)
+            .padding(.top, 26)
             .padding(.bottom, 4)
 
             VStack(spacing: 4) {
@@ -614,11 +695,8 @@ struct SettingsView: View {
                             Spacer()
                         }
                         .padding(.horizontal, 10)
-                        .padding(.vertical, 7)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7)
-                                .fill(vm.selectedSection == section ? Color.accentColor.opacity(0.16) : Color.clear)
-                        )
+                        .padding(.vertical, 8)
+                        .jyGlassNavSelected(vm.selectedSection == section)
                         .foregroundColor(vm.selectedSection == section ? .accentColor : .primary)
                         .contentShape(Rectangle())
                     }
@@ -639,9 +717,9 @@ struct SettingsView: View {
             .padding(.horizontal, 14)
             .padding(.bottom, 14)
         }
-        .frame(width: 182)
+        .frame(width: 186)
         .frame(maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.65))
+        .jyGlassCard(cornerRadius: 16)
     }
 
     @ViewBuilder
@@ -685,16 +763,9 @@ struct SettingsView: View {
                 }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(
-            RoundedRectangle(cornerRadius: 10)
-                .fill(Color(nsColor: .controlBackgroundColor))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .stroke(Color(nsColor: .separatorColor), lineWidth: 0.7)
-                )
-        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .jyGlassCard(cornerRadius: 14)
     }
 
     private func previewPill(label: String, text: String, selected: Bool, fontSize: CGFloat, smallSize: CGFloat) -> some View {
@@ -799,10 +870,12 @@ struct SettingsView: View {
                     Button("開啟設定資料夾") {
                         vm.openConfigFolder()
                     }
+                    .jyGlassSecondaryButton()
                     Spacer()
                     Button("清除學習紀錄", role: .destructive) {
                         vm.showClearConfirm = true
                     }
+                    .jyGlassSecondaryButton()
                 }
             } header: {
                 Text("資料與維護")
@@ -838,12 +911,13 @@ struct SettingsView: View {
                         Button("登出") {
                             vm.logoutGoogleDrive()
                         }
+                        .jyGlassSecondaryButton()
                         .disabled(vm.isBusy)
                     } else {
                         Button("登入 Google Drive") {
                             vm.loginGoogleDrive()
                         }
-                        .buttonStyle(.borderedProminent)
+                        .jyGlassProminentButton()
                         .disabled(vm.isBusy)
                     }
                 }
@@ -913,12 +987,13 @@ struct SettingsView: View {
                     Button("立即同步") {
                         vm.syncNow()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .jyGlassProminentButton()
                     .disabled(vm.isBusy)
                     Spacer()
                     Button("開啟本機資料夾") {
                         vm.openConfigFolder()
                     }
+                    .jyGlassSecondaryButton()
                 }
                 if !vm.statusMessage.isEmpty {
                     Text(vm.statusMessage)
@@ -944,9 +1019,11 @@ struct SettingsView: View {
                 Button("匯入 TSV") {
                     vm.importCustomWordsTSV()
                 }
+                .jyGlassSecondaryButton()
                 Button("匯出 TSV") {
                     vm.exportCustomWordsTSV()
                 }
+                .jyGlassSecondaryButton()
             }
 
             HStack {
@@ -1016,7 +1093,7 @@ struct SettingsView: View {
                 Button(vm.editingOriginal == nil ? "新增" : "更新") {
                     vm.saveCustomWord()
                 }
-                .buttonStyle(.borderedProminent)
+                .jyGlassProminentButton()
             }
 
             if !vm.wordStatusMessage.isEmpty {
@@ -1139,7 +1216,10 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let hosting = NSHostingController(rootView: SettingsView(vm: viewModel))
         let win = NSWindow(contentViewController: hosting)
         win.title = "JyutIME 設定"
-        win.styleMask = [.titled, .closable, .miniaturizable]
+        win.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
+        win.titlebarAppearsTransparent = true
+        win.titleVisibility = .hidden
+        win.isMovableByWindowBackground = true
         win.isReleasedWhenClosed = false
         win.center()
         win.delegate = self
