@@ -1263,14 +1263,14 @@ dependencies = [
 
 [[package]]
 name = "ime-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ime-core",
 ]
 
 [[package]]
 name = "ime-compiler"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ime-core",
  "serde_json",
@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "ime-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "chrono",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "ime-ffi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ime-core",
  "serde",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "ime-win"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ime-core",
  "windows",
@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "ime-win-settings"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "eframe",
@@ -1323,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "ime-win-tray"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "windows",
  "winresource",

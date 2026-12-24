@@ -798,3 +798,218 @@ fn forget_personal_prediction_shift_tab_url_and_prefs_sync() {
     assert_eq!(local.candidate_layout, "vertical");
     assert_eq!(local.font_size, 20);
 }
+
+#[test]
+fn colloquial_gam_partial_selection_and_segmentation_fixes() {
+    let mut eng = load_engine();
+
+    // 1. `gam` -> #1 `咁`, academic `噉` still reachable on a later page
+    let gam_p1 = type_str(&mut eng, "gam");
+    assert_eq!(gam_p1.first().map(|s| s.as_str()), Some("咁"), "gam -> {gam_p1:?}");
+    let gam_all = type_all_pages(&mut eng, "gam", 4);
+    assert!(gam_all.iter().any(|c| c == "噉"), "gam missing 噉 on later pages: {gam_all:?}");
+
+    // 2. `gamnei` -> #1 `咁你`, page 1 contains partial `咁`; selecting `咁` leaves `nei`
+    let gamnei = type_str(&mut eng, "gamnei");
+    assert_eq!(gamnei.first().map(|s| s.as_str()), Some("咁你"), "gamnei -> {gamnei:?}");
+    assert!(gamnei.iter().any(|c| c == "咁"), "gamnei missing partial 咁 on page 1: {gamnei:?}");
+    let pos = gamnei.iter().position(|c| c == "咁").unwrap();
+    let cm = eng.process_key(KeyEvent::char((b'1' + pos as u8) as char));
+    assert_eq!(cm.commit_text.as_deref(), Some("咁"));
+    assert_eq!(cm.state.preedit, "nei");
+    let rem_cands: Vec<&str> = cm.state.page_candidates.iter().map(|c| c.text.as_str()).collect();
+    assert!(rem_cands.iter().any(|&c| c == "你" || c == "呢"), "remaining nei cands: {rem_cands:?}");
+
+    // 3. Common `gam*` phrases normalize `噉` -> `咁`
+    for (code, expected) in [
+        ("gamhai", "咁係"),
+        ("gamdim", "咁點"),
+        ("gamngo", "咁我"),
+        ("gamge", "咁嘅"),
+        ("haigam", "係咁"),
+        ("mhaigam", "唔係咁"),
+    ] {
+        let cands = type_str(&mut eng, code);
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some(expected),
+            "{code} -> {cands:?}"
+        );
+        assert!(
+            cands.iter().all(|c| !c.contains('噉')),
+            "{code} still contains 噉: {cands:?}"
+        );
+    }
+
+    // 4. `gamneidim` -> #1 `咁你點` + both `咁你` and `咁` selectable as partials
+    let gamneidim = type_str(&mut eng, "gamneidim");
+    assert_eq!(gamneidim.first().map(|s| s.as_str()), Some("咁你點"), "gamneidim -> {gamneidim:?}");
+    assert!(gamneidim.iter().any(|c| c == "咁你"), "gamneidim missing partial 咁你: {gamneidim:?}");
+    assert!(gamneidim.iter().any(|c| c == "咁"), "gamneidim missing partial 咁: {gamneidim:?}");
+
+    // 5. Explicit `gam'nei` partial selection trims leading apostrophe from remaining `nei`
+    let gam_q_nei = type_str(&mut eng, "gam'nei");
+    let q_pos = gam_q_nei.iter().position(|c| c == "咁").expect("gam'nei missing partial 咁");
+    let q_cm = eng.process_key(KeyEvent::char((b'1' + q_pos as u8) as char));
+    assert_eq!(q_cm.commit_text.as_deref(), Some("咁"));
+    assert_eq!(q_cm.state.preedit, "nei");
+
+    // 6. Spurious multi-syllable splits over 1-syllable canonical inputs
+    let zing = type_str(&mut eng, "zing");
+    assert_eq!(zing.first().map(|s| s.as_str()), Some("整"), "zing -> {zing:?}");
+    assert_eq!(eng.state().preedit, "zing");
+
+    let meng = type_str(&mut eng, "meng");
+    assert_eq!(meng.first().map(|s| s.as_str()), Some("名"), "meng -> {meng:?}");
+    assert_eq!(eng.state().preedit, "meng");
+
+    let haan = type_str(&mut eng, "haan");
+    assert_ne!(haan.first().map(|s| s.as_str()), Some("蝦仁"), "haan -> {haan:?}");
+    assert_eq!(eng.state().preedit, "haan");
+
+    // 7. Hypercorrective `ng-` / `ow` fuzzy derivations penalized
+    for (code, expected) in [
+        ("ngoyiu", "我要"),
+        ("ngodou", "我都"),
+        ("ngom", "我唔"),
+        ("ngowan", "我揾"),
+        ("ngowaa", "我話"),
+    ] {
+        let cands = type_str(&mut eng, code);
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some(expected),
+            "{code} -> {cands:?}"
+        );
+    }
+
+    // 8. Completion noise capped & partials surfaced on page 1
+    let ngohai = type_str(&mut eng, "ngohai");
+    assert!(ngohai.iter().any(|c| c == "我"), "ngohai missing partial 我: {ngohai:?}");
+    assert!(!ngohai.iter().any(|c| c == "我係北京嚟"), "ngohai noisy completion leaked: {ngohai:?}");
+
+    let yugo = type_str(&mut eng, "yugo");
+    assert!(!yugo.iter().any(|c| c == "漁哥大酒樓"), "yugo noisy completion leaked: {yugo:?}");
+
+    let mhou = type_str(&mut eng, "mhou");
+    assert!(
+        mhou.iter().take(3).any(|c| c == "唔好意思"),
+        "mhou missing 唔好意思 in top 3: {mhou:?}"
+    );
+
+    // 9. Prediction after `咁` does not contain `噉`
+    eng.reset();
+    for ch in "gam".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    let after_gam = eng.process_key(KeyEvent::key(KeyCode::Space));
+    assert_eq!(after_gam.commit_text.as_deref(), Some("咁"));
+    assert!(
+        after_gam.state.page_candidates.iter().all(|c| !c.text.contains('噉')),
+        "prediction after 咁 contained 噉: {:?}",
+        after_gam.state.page_candidates
+    );
+}
+
+#[test]
+fn hk_priority_and_compositional_ranking() {
+    let mut eng = load_engine();
+
+    // 1. Screenshot & everyday spoken particle phrases beat obscure low-weight dict entries
+    for (code, expected) in [
+        ("houa", "好呀"),
+        ("houaa", "好呀"),
+        ("houga", "好㗎"),
+        ("houze", "好啫"),
+        ("haize", "係啫"),
+        ("dakla", "得啦"),
+        ("daka", "得呀"),
+        ("heoia", "去呀"),
+        ("heoila", "去啦"),
+        ("haila", "係啦"),
+        ("gamla", "咁啦"),
+        ("gama", "咁呀"),
+        ("gamwo", "咁喎"),
+        ("gamsin", "咁先"),
+        ("taila", "睇啦"),
+    ] {
+        let cands = type_str(&mut eng, code);
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some(expected),
+            "{code} -> {cands:?}"
+        );
+    }
+
+    // 2. Pronoun + verb/adj compositions & attested `半夜` beat obscure dict entries
+    for (code, expected) in [
+        ("ngodou", "我都"),
+        ("ngowaa", "我話"),
+        ("ngozi", "我知"),
+        ("neizi", "你知"),
+        ("neiyau", "你有"),
+        ("neimou", "你冇"),
+        ("neiheoi", "你去"),
+        ("neiwan", "你揾"),
+        ("neitai", "你睇"),
+        ("keoizi", "佢知"),
+        ("keoitai", "佢睇"),
+        ("keoidou", "佢都"),
+        ("jiuzou", "要做"),
+        ("bunye", "半夜"),
+        ("ngogam", "我咁"),
+        ("neigam", "你咁"),
+        ("zunggam", "仲咁"),
+        ("dimgam", "點咁"),
+    ] {
+        let cands = type_str(&mut eng, code);
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some(expected),
+            "{code} -> {cands:?}"
+        );
+    }
+
+    // 3. Curated single-syllable HK priority fixes (audited against Cifu + HKCanCor + jyutime.dat)
+    for (code, expected) in [
+        ("gei", "幾"),
+        ("dong", "當"),
+        ("can", "親"),
+        ("jing", "應"),
+        ("ying", "應"),
+        ("jyu", "如"),
+        ("jin", "現"),
+        ("deng", "頂"),
+        ("saa", "沙"),
+        ("ping", "平"),
+        ("hang", "行"),
+        ("haan", "閒"),
+        ("daam", "擔"),
+        ("wing", "永"),
+        ("ceon", "春"),
+        ("zeon", "進"),
+        ("faat", "發"),
+        ("biu", "表"),
+        ("kok", "確"),
+        ("zat", "質"),
+        ("zyut", "絕"),
+    ] {
+        let cands = type_str(&mut eng, code);
+        assert_eq!(
+            cands.first().map(|s| s.as_str()),
+            Some(expected),
+            "{code} -> {cands:?}"
+        );
+    }
+
+    // `daam` must NOT normalize `噉` into `咁`
+    let daam = type_str(&mut eng, "daam");
+    assert!(!daam.iter().any(|c| c == "咁"), "daam wrongly normalized to 咁: {daam:?}");
+
+    // `lo` surfaces both `囉` and `攞` in top 2
+    let lo = type_str(&mut eng, "lo");
+    assert!(
+        lo.iter().take(2).any(|c| c == "囉") && lo.iter().take(2).any(|c| c == "攞"),
+        "lo top 2 should contain 囉 and 攞: {lo:?}"
+    );
+}

@@ -865,9 +865,36 @@ impl CompiledBundle {
         out
     }
 
+    pub fn convert_hk_display(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for ch in text.chars() {
+            out.push(colloquial_hk_char(self.hk_variant_char(ch)));
+        }
+        out
+    }
+
     pub fn canonical_toned_syllables_iter(&self) -> impl Iterator<Item = &str> {
         let raw = std::str::from_utf8(self.sec_bytes(SEC_CANON_TONED)).unwrap_or("");
         raw.lines().filter(|l| !l.is_empty())
+    }
+}
+
+#[inline]
+pub fn colloquial_hk_char(ch: char) -> char {
+    match ch {
+        '噉' => '咁',
+        '喥' => '度',
+        _ => ch,
+    }
+}
+
+/// Fast zero-alloc colloquial HK display normalization (`噉 -> 咁`, `喥 -> 度`).
+#[inline]
+pub fn normalize_colloquial_hk(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(['噉', '喥']) {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.chars().map(colloquial_hk_char).collect())
     }
 }
 

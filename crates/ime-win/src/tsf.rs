@@ -47,8 +47,12 @@ thread_local! {
 }
 
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    const VK_RETURN_CODE: u16 = 0x0D;
     let mut hook_handle = HHOOK::default();
     let mut fired_service: usize = 0;
+    let mut return_service: usize = 0;
+    let mut is_up = false;
+    let mut is_repeat = false;
 
     THREAD_HOOK.with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut() {
@@ -57,8 +61,11 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 if code == HC_ACTION as i32 {
                     let vk = wparam.0 as u16;
                     let flags = lparam.0 as u32;
-                    let is_up = (flags & 0x8000_0000) != 0;
-                    let is_repeat = (flags & 0x4000_0000) != 0;
+                    is_up = (flags & 0x8000_0000) != 0;
+                    is_repeat = (flags & 0x4000_0000) != 0;
+                    if vk == VK_RETURN_CODE {
+                        return_service = ctx.service_ptr;
+                    }
                     if is_up {
                         if ctx.shift_tracker.on_key_up(vk) {
                             fired_service = ctx.service_ptr;
@@ -70,6 +77,18 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             }
         }
     });
+
+    if return_service != 0 {
+        let svc: &JyutTextService_Impl = &*(return_service as *const JyutTextService_Impl);
+        let eat = if !is_up {
+            svc.try_dismiss_prediction_on_return(is_repeat)
+        } else {
+            svc.consume_return_up_from_hook()
+        };
+        if eat {
+            return LRESULT(1);
+        }
+    }
 
     if fired_service != 0 {
         // Safety: THREAD_HOOK only stores the pointer while JyutTextService_Impl is alive on this STA thread.
@@ -486,6 +505,49 @@ impl JyutTextService {
 }
 
 impl JyutTextService_Impl {
+    fn try_dismiss_prediction_on_return(&self, is_repeat: bool) -> bool {
+        let mods = crate::keys::current_modifiers();
+        if mods.shift || mods.has_shortcut_mod() {
+            return false;
+        }
+        let dismissed = {
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return false;
+            };
+            if is_repeat && st.eat_return_up {
+                return true;
+            }
+            let should_dismiss = st
+                .engine
+                .as_ref()
+                .is_some_and(|eng| !eng.is_composing() && eng.state().is_prediction);
+            if should_dismiss {
+                if let Some(eng) = st.engine.as_mut() {
+                    let _ = eng.reset();
+                }
+                st.pending_dismiss_return = false;
+                st.eat_return_up = true;
+                true
+            } else {
+                false
+            }
+        };
+        if dismissed {
+            ui::hide_window();
+        }
+        dismissed
+    }
+
+    fn consume_return_up_from_hook(&self) -> bool {
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            if st.eat_return_up {
+                st.eat_return_up = false;
+                return true;
+            }
+        }
+        false
+    }
+
     fn handle_shift_tap_from_hook(&self) {
         let (hinst, tm, tid, resp, cached_rect) = {
             let Ok(mut st) = self.state.try_borrow_mut() else {
@@ -758,7 +820,7 @@ impl ITfKeyEventSink_Impl for JyutTextService_Impl {
                 let Some(eng) = st.engine.as_mut() else {
                     return Ok(BOOL(0));
                 };
-                if ev.code == KeyCode::Return && !ev.modifiers.has_shortcut_mod() {
+                if ev.code == KeyCode::Return && !ev.modifiers.has_shortcut_mod() && !ev.modifiers.shift {
                     if eng.is_composing() {
                         (Some((false, true)), true, false)
                     } else if eng.state().is_prediction {
@@ -825,15 +887,26 @@ impl ITfKeyEventSink_Impl for JyutTextService_Impl {
             let Ok(mut st) = self.state.try_borrow_mut() else {
                 return Ok(BOOL(0));
             };
-            let dismiss = ev.code == KeyCode::Return && st.pending_dismiss_return;
+            let dismiss = ev.code == KeyCode::Return
+                && !ev.modifiers.has_shortcut_mod()
+                && !ev.modifiers.shift
+                && (st.pending_dismiss_return
+                    || st
+                        .engine
+                        .as_ref()
+                        .is_some_and(|eng| !eng.is_composing() && eng.state().is_prediction));
             st.pending_dismiss_return = false;
-            let Some(eng) = st.engine.as_mut() else {
-                return Ok(BOOL(0));
-            };
             if dismiss {
+                st.eat_return_up = true;
+                let Some(eng) = st.engine.as_mut() else {
+                    return Ok(BOOL(0));
+                };
                 let _ = eng.reset();
                 (true, None)
             } else {
+                let Some(eng) = st.engine.as_mut() else {
+                    return Ok(BOOL(0));
+                };
                 (false, Some(eng.process_key(ev)))
             }
         };
@@ -916,13 +989,23 @@ impl ITfCompositionSink_Impl for JyutTextService_Impl {
         _ecwrite: u32,
         _pcomposition: Option<&ITfComposition>,
     ) -> Result<()> {
-        if let Ok(mut st) = self.state.try_borrow_mut() {
-            st.composition = None;
-            if let Some(eng) = st.engine.as_mut() {
-                eng.clear_composition();
+        let should_hide = if let Ok(mut st) = self.state.try_borrow_mut() {
+            let had_comp = st.composition.take().is_some();
+            let eng_composing = st.engine.as_ref().is_some_and(|e| e.is_composing());
+            if had_comp || eng_composing {
+                if let Some(eng) = st.engine.as_mut() {
+                    eng.clear_composition();
+                }
+                true
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if should_hide {
+            ui::hide_window();
         }
-        ui::hide_window();
         Ok(())
     }
 }

@@ -4,7 +4,7 @@
 //! suffix fallback, then supplements with `bigram_predict` mined from `essay-cantonese.txt`,
 //! filtering out Mandarin-only tails while whitelisting HK words like `的士`/`的確`/`目的`.
 
-use crate::dict::{is_emoji_or_symbol_only, CompiledBundle};
+use crate::dict::{is_emoji_or_symbol_only, normalize_colloquial_hk, CompiledBundle};
 use crate::userdb::UserDb;
 use std::collections::HashSet;
 
@@ -120,33 +120,45 @@ pub fn predict_next(bundle: &CompiledBundle, last_text: &str, limit: usize) -> V
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    if let Some(key) = resolve_key(bundle, trimmed, true) {
-        for w in bundle.hk_predict_iter(&key) {
-            if out.len() >= limit {
-                break;
-            }
-            if w.is_empty() || is_emoji_or_symbol_only(w) || is_mandarin_pred(w) {
-                continue;
-            }
-            if seen.insert(w.to_string()) {
-                out.push(w.to_string());
-            }
-        }
-    }
-    if out.len() < limit {
-        if let Some(key) = resolve_key(bundle, trimmed, false) {
-            for w in bundle.bigram_predict_iter(&key) {
-                if out.len() >= limit {
-                    break;
-                }
-                if w.is_empty() || is_emoji_or_symbol_only(w) || is_mandarin_pred(w) {
-                    continue;
-                }
-                if seen.insert(w.to_string()) {
-                    out.push(w.to_string());
+    let push_from_key = |k_input: &str, out: &mut Vec<String>, seen: &mut HashSet<String>| {
+        if out.len() < limit {
+            if let Some(key) = resolve_key(bundle, k_input, true) {
+                for w in bundle.hk_predict_iter(&key) {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    if w.is_empty() || is_emoji_or_symbol_only(w) || is_mandarin_pred(w) {
+                        continue;
+                    }
+                    let nw = normalize_colloquial_hk(w).into_owned();
+                    if seen.insert(nw.clone()) {
+                        out.push(nw);
+                    }
                 }
             }
         }
+        if out.len() < limit {
+            if let Some(key) = resolve_key(bundle, k_input, false) {
+                for w in bundle.bigram_predict_iter(&key) {
+                    if out.len() >= limit {
+                        break;
+                    }
+                    if w.is_empty() || is_emoji_or_symbol_only(w) || is_mandarin_pred(w) {
+                        continue;
+                    }
+                    let nw = normalize_colloquial_hk(w).into_owned();
+                    if seen.insert(nw.clone()) {
+                        out.push(nw);
+                    }
+                }
+            }
+        }
+    };
+
+    push_from_key(trimmed, &mut out, &mut seen);
+    if out.len() < limit && trimmed.contains('咁') {
+        let alt = trimmed.replace('咁', "噉");
+        push_from_key(&alt, &mut out, &mut seen);
     }
     out
 }
@@ -173,8 +185,9 @@ pub fn predict_next_with_userdb(
         if w.is_empty() || is_emoji_or_symbol_only(&w) || is_mandarin_pred(&w) {
             continue;
         }
-        if seen.insert(w.clone()) {
-            out.push(w);
+        let nw = normalize_colloquial_hk(&w).into_owned();
+        if seen.insert(nw.clone()) {
+            out.push(nw);
         }
     }
 

@@ -14,6 +14,29 @@ use theme::{
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
 fn main() -> eframe::Result<()> {
+    #[cfg(target_os = "windows")]
+    let _instance_mutex = {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+        use windows::Win32::System::Threading::CreateMutexW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+        let mutex = unsafe { CreateMutexW(None, false, w!("Local\\JyutIME_Settings_Mutex")) };
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                if let Ok(hwnd) = FindWindowW(PCWSTR::null(), w!("JyutIME 設定")) {
+                    if !hwnd.0.is_null() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        mutex
+    };
+
     let icon_data = load_window_icon();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("JyutIME 設定")

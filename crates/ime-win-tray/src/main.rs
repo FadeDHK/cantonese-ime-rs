@@ -13,7 +13,7 @@ mod win_tray {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -24,16 +24,14 @@ mod win_tray {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
-        GetCursorPos, GetMessageW, LoadImageW, PostQuitMessage, RegisterClassExW,
-        RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, TrackPopupMenuEx,
-        TranslateMessage, HICON, IMAGE_ICON, LR_SHARED, MF_SEPARATOR, MF_STRING, MSG,
-        TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WNDCLASSEXW,
+        FindWindowW, GetCursorPos, GetMessageW, LoadImageW, PostQuitMessage, RegisterClassExW,
+        RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow,
+        TrackPopupMenuEx, TranslateMessage, HICON, IMAGE_ICON, LR_SHARED, MF_SEPARATOR, MF_STRING,
+        MSG, SW_RESTORE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, WNDCLASSEXW,
     };
 
     const WM_TRAYICON: u32 = 0x8000 + 42;
     const WM_DESTROY: u32 = 0x0002;
-    const WM_LBUTTONUP: u32 = 0x0202;
-    const WM_RBUTTONUP: u32 = 0x0205;
     const WM_CONTEXTMENU: u32 = 0x007B;
     const NIN_SELECT: u32 = 0x0400;
     const NIN_KEYSELECT: u32 = 0x0401;
@@ -44,6 +42,7 @@ mod win_tray {
     const CMD_EXIT: usize = 1004;
 
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+    static LAST_OPEN_MS: AtomicU64 = AtomicU64::new(0);
 
     fn module_dir() -> PathBuf {
         let mut buf = [0u16; 512];
@@ -62,6 +61,25 @@ mod win_tray {
     }
 
     fn open_settings() {
+        unsafe {
+            if let Ok(existing) = FindWindowW(PCWSTR::null(), w!("JyutIME 設定")) {
+                if !existing.0.is_null() {
+                    let _ = ShowWindow(existing, SW_RESTORE);
+                    let _ = SetForegroundWindow(existing);
+                    return;
+                }
+            }
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = LAST_OPEN_MS.load(Ordering::Relaxed);
+        if prev != 0 && now_ms.saturating_sub(prev) < 600 {
+            return;
+        }
+        LAST_OPEN_MS.store(now_ms, Ordering::Relaxed);
+
         let dir = module_dir();
         let exe = dir.join("jyutime-settings.exe");
         if exe.is_file() {
@@ -192,8 +210,8 @@ mod win_tray {
         if msg == WM_TRAYICON {
             let event = (lparam.0 & 0xFFFF) as u32;
             match event {
-                WM_LBUTTONUP | NIN_SELECT | NIN_KEYSELECT => open_settings(),
-                WM_RBUTTONUP | WM_CONTEXTMENU => show_context_menu(hwnd),
+                NIN_SELECT | NIN_KEYSELECT => open_settings(),
+                WM_CONTEXTMENU => show_context_menu(hwnd),
                 _ => {}
             }
             return LRESULT(0);

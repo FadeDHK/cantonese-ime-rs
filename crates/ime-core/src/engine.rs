@@ -1139,7 +1139,10 @@ impl Engine {
         let was_pred = cand.is_prediction;
         let out_text = cand.text.clone();
         let consumed = cand.consumed_len;
-        let is_partial = !was_pred && consumed > 0 && consumed < self.input.len();
+        let is_partial = !was_pred
+            && consumed > 0
+            && consumed < self.input.len()
+            && self.input.is_char_boundary(consumed);
         let raw_lower = self.input.to_lowercase();
         let (prev_commit, prev_is_punct) = {
             let s = self.session();
@@ -1195,9 +1198,15 @@ impl Engine {
         }
 
         if is_partial {
-            self.input = self.input[consumed..].to_string();
-            self.cursor = self.input.len();
-            self.refresh_candidates();
+            let rem = self.input[consumed..].trim_start_matches('\'').to_string();
+            if rem.is_empty() {
+                self.clear_composition();
+                self.maybe_open_prediction();
+            } else {
+                self.input = rem;
+                self.cursor = self.input.len();
+                self.refresh_candidates();
+            }
         } else {
             self.clear_composition();
             self.maybe_open_prediction();
@@ -1431,7 +1440,7 @@ impl Engine {
             let out_txt = if is_en && space_armed && !txt.starts_with(' ') {
                 format!(" {txt}")
             } else if apply_hk && has_cjk(txt) {
-                self.bundle.convert_hk_variants(txt)
+                self.bundle.convert_hk_display(txt)
             } else {
                 txt.clone()
             };
@@ -1457,7 +1466,7 @@ impl Engine {
             let out_txt = if is_en && space_armed && !txt.starts_with(' ') {
                 format!(" {txt}")
             } else if apply_hk && has_cjk(txt) {
-                self.bundle.convert_hk_variants(txt)
+                self.bundle.convert_hk_display(txt)
             } else {
                 txt.to_string()
             };
@@ -1521,15 +1530,25 @@ impl Engine {
             }
         };
         let cant_matches = lookup_cantonese(&self.bundle, &self.userdb, &raw, prev_cjk.as_deref(), now);
-        let mut cn_real = Vec::new();
+        let mut cn_strong = Vec::new();
+        let mut cn_comp_pool: Vec<(u64, InternalCand)> = Vec::new();
+        let mut cn_top_comp = Vec::new();
         let mut cn_demoted = Vec::new();
         let mut cn_partial = Vec::new();
+        let mut demoted_comp_count = 0usize;
         for m in cant_matches {
             let disp = if apply_hk {
-                self.bundle.convert_hk_variants(&m.text)
+                if m.code == "daam" || raw_lower == "daam" {
+                    self.bundle.convert_hk_variants(&m.text)
+                } else {
+                    self.bundle.convert_hk_display(&m.text)
+                }
             } else {
                 m.text.clone()
             };
+            let preedit_syls = m.preedit.split_whitespace().count();
+            let disp_chars = disp.chars().count();
+            let score = m.score;
             let ic = InternalCand {
                 text: disp,
                 comment: String::new(),
@@ -1544,8 +1563,10 @@ impl Engine {
                 CantMatchKind::Phrase => {
                     if m.is_fuzzy_ee_multi && input_len >= 4 {
                         cn_demoted.push(ic);
+                    } else if m.is_strong_phrase {
+                        cn_strong.push(ic);
                     } else {
-                        cn_real.push(ic);
+                        cn_comp_pool.push((score, ic));
                     }
                 }
                 CantMatchKind::Abbrev => {
@@ -1553,23 +1574,66 @@ impl Engine {
                     if input_len >= 3 && !en_exact.is_empty() {
                         cn_demoted.push(ic);
                     } else {
-                        cn_real.push(ic);
+                        cn_strong.push(ic);
                     }
                 }
                 CantMatchKind::Completion => {
-                    // Long prefix extensions (`坐卧不寧` on `zoo`, `美庭花園` on `meiting`)
-                    // stay below exact Cantonese & exact English matches.
-                    cn_demoted.push(ic);
+                    if !m.is_fuzzy_ee_multi
+                        && disp_chars <= 4
+                        && disp_chars <= preedit_syls + 2
+                        && m.score >= 150_000
+                        && cn_top_comp.len() < 2
+                    {
+                        cn_top_comp.push(ic);
+                    } else if demoted_comp_count < 6 {
+                        demoted_comp_count += 1;
+                        cn_demoted.push(ic);
+                    }
                 }
                 CantMatchKind::Sentence => {
-                    if (!space_armed && m.is_high_confidence_sent) || input_len < 3 {
-                        cn_real.push(ic);
+                    let allow_sent_over_en = en_exact.is_empty() || input_len > 4;
+                    if allow_sent_over_en
+                        && ((!space_armed && m.is_high_confidence_sent) || input_len < 3)
+                    {
+                        cn_strong.push(ic);
+                    } else if !space_armed && !m.is_fuzzy_ee_multi && en_exact.is_empty() {
+                        cn_comp_pool.push((score, ic));
                     } else {
                         cn_demoted.push(ic);
                     }
                 }
                 CantMatchKind::Partial => cn_partial.push(ic),
             }
+        }
+        cn_comp_pool.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut cn_real = cn_strong;
+        if en_exact.is_empty() {
+            for (_, ic) in cn_comp_pool.drain(..) {
+                cn_real.push(ic);
+            }
+        } else {
+            for (_, ic) in cn_comp_pool.drain(..) {
+                cn_demoted.push(ic);
+            }
+        }
+
+        // Preserve academic `噉` on page 2 when single-syllable `gam` normalizes to `咁`
+        if apply_hk && raw_lower == "gam" {
+            let pos = cn_real.len().min(8);
+            cn_real.insert(
+                pos,
+                InternalCand {
+                    text: "噉".to_string(),
+                    comment: String::new(),
+                    learn_code: "gam".to_string(),
+                    preedit: raw.clone(),
+                    consumed_len: raw.len(),
+                    is_english: false,
+                    is_emoji: false,
+                    is_prediction: false,
+                },
+            );
         }
 
         // 7. 2-letter HK place shortcuts (inserted after top 2 real Cantonese words!)
@@ -1578,7 +1642,7 @@ impl Engine {
             .hk_places_iter(&raw_lower)
             .map(|(txt, _)| {
                 let disp = if apply_hk {
-                    self.bundle.convert_hk_variants(txt)
+                    self.bundle.convert_hk_display(txt)
                 } else {
                     txt.to_string()
                 };
@@ -1620,6 +1684,9 @@ impl Engine {
             }
         }
 
+        let has_en_exact = !en_exact.is_empty();
+        let had_cn_real = cn_real_count > 0;
+
         // 8. Exact English words (beat fabricated sentences, completions & fuzzy-ee multi-syllable matches!)
         if !en_exact_emitted {
             for em in en_exact {
@@ -1647,12 +1714,41 @@ impl Engine {
             }
         }
 
-        // 9. Demoted sentences & fuzzy-ee multi-syllable Cantonese (`未聽` on `meeting`, `咗我` on `zoo`)
+        // 9. Low-priority date/time (`date` / `time` exact input -> AFTER English words!)
+        for sc in shortcuts {
+            if sc.priority == ShortcutPriority::Low && seen.insert(sc.text.clone()) {
+                out.push(InternalCand {
+                    text: sc.text,
+                    comment: sc.comment,
+                    learn_code: String::new(),
+                    preedit: raw.clone(),
+                    consumed_len: raw.len(),
+                    is_english: false,
+                    is_emoji: false,
+                    is_prediction: false,
+                });
+            }
+        }
+
+        // 10. Top high-frequency short completions (e.g. `唔好意思` on `mhou`)
+        for ic in cn_top_comp {
+            self.push_with_emoji(&mut out, &mut seen, ic, &mut real_idx, &mut emoji_total);
+        }
+
+        // 11. Partial-prefix Cantonese selection right on page 1 for Cantonese inputs
+        let defer_partial = has_en_exact && !had_cn_real;
+        if !defer_partial {
+            for ic in cn_partial.drain(..) {
+                self.push_with_emoji(&mut out, &mut seen, ic, &mut real_idx, &mut emoji_total);
+            }
+        }
+
+        // 12. Demoted sentences, noisy completions & fuzzy-ee multi-syllable Cantonese
         for ic in cn_demoted {
             self.push_with_emoji(&mut out, &mut seen, ic, &mut real_idx, &mut emoji_total);
         }
 
-        // 10. English prefix completions
+        // 13. English prefix completions
         for em in en_comp {
             let out_txt = if space_armed && !em.text.starts_with(' ') {
                 format!(" {}", em.text)
@@ -1677,23 +1773,7 @@ impl Engine {
             );
         }
 
-        // 11. Low-priority date/time (`date` / `time` exact input -> AFTER English words!)
-        for sc in shortcuts {
-            if sc.priority == ShortcutPriority::Low && seen.insert(sc.text.clone()) {
-                out.push(InternalCand {
-                    text: sc.text,
-                    comment: sc.comment,
-                    learn_code: String::new(),
-                    preedit: raw.clone(),
-                    consumed_len: raw.len(),
-                    is_english: false,
-                    is_emoji: false,
-                    is_prediction: false,
-                });
-            }
-        }
-
-        // 12. Partial-prefix Cantonese fallbacks
+        // 14. Deferred partial-prefix fallbacks (for pure exact English words like `meeting`/`date`)
         for ic in cn_partial {
             self.push_with_emoji(&mut out, &mut seen, ic, &mut real_idx, &mut emoji_total);
         }

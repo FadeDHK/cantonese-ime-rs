@@ -5,6 +5,7 @@ pub mod dict;
 pub mod engine;
 pub mod english;
 pub mod gdrive;
+pub mod hk_priority;
 pub mod predict;
 pub mod segmenter;
 pub mod shortcuts;
