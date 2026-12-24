@@ -1,5 +1,5 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "0.4.1"
+  #define MyAppVersion "0.4.2"
 #endif
 
 [Setup]
@@ -59,6 +59,8 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   FindRec: TFindRec;
   OldPath: String;
+  ActiveDll: String;
+  BackupDll: String;
 begin
   StopJyutProcesses();
   if FindFirst(ExpandConstant('{app}\jyutime_tsf.dll.*.old'), FindRec) then
@@ -71,6 +73,24 @@ begin
     finally
       FindClose(FindRec);
     end;
+  end;
+  if FindFirst(ExpandConstant('{app}\is-*.tmp'), FindRec) then
+  begin
+    try
+      repeat
+        OldPath := ExpandConstant('{app}\') + FindRec.Name;
+        DeleteFile(OldPath);
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
+  ActiveDll := ExpandConstant('{app}\jyutime_tsf.dll');
+  if FileExists(ActiveDll) then
+  begin
+    BackupDll := ActiveDll + '.' + GetDateTimeString('yyyymmddhhnnss', #0, #0) + '.old';
+    if RenameFile(ActiveDll, BackupDll) then
+      DeleteFile(BackupDll);
   end;
   Result := '';
 end;

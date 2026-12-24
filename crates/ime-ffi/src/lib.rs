@@ -1,4 +1,5 @@
 //! C-ABI bridge for Swift (`JyutIME.app` on macOS) and any external host.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use ime_core::{
     ActionResponse, CompiledBundle, Config, Engine, KeyCode, KeyEvent, Modifiers, UserDb,

@@ -1013,3 +1013,82 @@ fn hk_priority_and_compositional_ranking() {
         "lo top 2 should contain 囉 and 攞: {lo:?}"
     );
 }
+
+#[test]
+fn hk_eui_variants_and_long_sentences() {
+    let mut eng = load_engine();
+
+    let heui = type_str(&mut eng, "heui");
+    assert_eq!(eng.state().preedit, "heui");
+    assert_eq!(heui.first().map(|s| s.as_str()), Some("去"), "heui -> {heui:?}");
+
+    let keui = type_str(&mut eng, "keui");
+    assert_eq!(keui.first().map(|s| s.as_str()), Some("佢"), "keui -> {keui:?}");
+
+    let seui = type_str(&mut eng, "seui");
+    assert!(
+        seui.iter().any(|c| c == "水") || seui.iter().any(|c| c == "衰"),
+        "seui -> {seui:?}"
+    );
+
+    let seungheui = type_str(&mut eng, "seungheui");
+    assert!(
+        seungheui.iter().any(|c| c == "想去" || c == "上去"),
+        "seungheui -> {seungheui:?}"
+    );
+
+    let ngoseungheui = type_str(&mut eng, "ngoseungheui");
+    assert!(
+        ngoseungheui.iter().any(|c| c == "我想去"),
+        "ngoseungheui -> {ngoseungheui:?}"
+    );
+
+    let long = type_str(&mut eng, "ngoseungheuisikfaan");
+    assert!(
+        long.iter().any(|c| c == "我想去食飯"),
+        "ngoseungheuisikfaan -> {long:?}"
+    );
+}
+
+#[test]
+fn ui_direct_selection_calc_url_and_shift_disabled() {
+    let mut eng = load_engine();
+
+    // Direct selection on calculator expression commits computed result instead of appending '1'
+    let _ = type_str(&mut eng, "=100+20");
+    let r = eng.select_page_candidate(0);
+    assert!(r.handled);
+    assert_eq!(r.commit_text.as_deref(), Some("120"));
+
+    // Direct selection on URL commits URL instead of appending '1'
+    let _ = type_str(&mut eng, "google.com");
+    let r = eng.select_page_candidate(0);
+    assert!(r.handled);
+    assert_eq!(r.commit_text.as_deref(), Some("google.com"));
+
+    // Direct selection on version commits version instead of appending '1'
+    let _ = type_str(&mut eng, "v0.4.2");
+    let r = eng.select_page_candidate(0);
+    assert!(r.handled);
+    assert_eq!(r.commit_text.as_deref(), Some("v0.4.2"));
+
+    // Direct selection & page move on normal Cantonese query
+    let _ = type_str(&mut eng, "gam");
+    assert_eq!(eng.state().page_no, 0);
+    let p2 = eng.page_move(true);
+    assert_eq!(p2.state.page_no, 1);
+    let p1 = eng.page_move(false);
+    assert_eq!(p1.state.page_no, 0);
+    let r = eng.select_page_candidate(0);
+    assert_eq!(r.commit_text.as_deref(), Some("咁"));
+
+    // Shift tap does NOT toggle ascii_mode when shift_switch is disabled
+    let dat = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/jyutime.dat");
+    let bundle = Arc::new(CompiledBundle::load_from_file(&dat).unwrap());
+    let mut cfg = Config::default();
+    cfg.shift_switch = false;
+    let mut eng2 = Engine::new(bundle, cfg, UserDb::in_memory());
+    assert!(!eng2.shift_switch_enabled());
+    let r_shift = eng2.handle_shift_tap();
+    assert!(!r_shift.state.ascii_mode);
+}

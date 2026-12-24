@@ -702,6 +702,24 @@ struct BeamResult<'a> {
 const MAX_SYL_LEN: usize = 8;
 const BEAM_WIDTH: usize = 28;
 
+fn eui_to_eoi_alias(slice: &str) -> Option<String> {
+    let bytes = slice.as_bytes();
+    let (body, tone_str) = if let Some(&last) = bytes.last() {
+        if (b'1'..=b'6').contains(&last) {
+            (&slice[..slice.len() - 1], &slice[slice.len() - 1..])
+        } else {
+            (slice, "")
+        }
+    } else {
+        return None;
+    };
+    if body.len() >= 4 && body.ends_with("eui") {
+        Some(format!("{}eoi{tone_str}", &body[..body.len() - 3]))
+    } else {
+        None
+    }
+}
+
 fn build_beam_paths<'a>(bundle: &'a CompiledBundle, s: &'a str) -> BeamResult<'a> {
     let n = s.len();
     let mut edges: Vec<Vec<LatticeEdge<'a>>> = vec![Vec::new(); n];
@@ -717,6 +735,7 @@ fn build_beam_paths<'a>(bundle: &'a CompiledBundle, s: &'a str) -> BeamResult<'a
         let max_j = (i + MAX_SYL_LEN).min(n);
         for j in (i + 1)..=max_j {
             let slice = &s[i..j];
+            let before = edges[i].len();
             for ti in bundle.syllable_targets(slice) {
                 let t = bundle.read_syl_target(ti);
                 edges[i].push(LatticeEdge {
@@ -728,6 +747,22 @@ fn build_beam_paths<'a>(bundle: &'a CompiledBundle, s: &'a str) -> BeamResult<'a
                     is_bad_fuzzy: is_bad_fuzzy(slice, t.canonical),
                     is_ng_drop: is_ng_drop(slice, t.canonical),
                 });
+            }
+            if edges[i].len() == before {
+                if let Some(alt) = eui_to_eoi_alias(slice) {
+                    for ti in bundle.syllable_targets(&alt) {
+                        let t = bundle.read_syl_target(ti);
+                        edges[i].push(LatticeEdge {
+                            end: j,
+                            canon: t.canonical,
+                            tone: t.tone,
+                            surface: slice,
+                            is_fuzzy_ee: t.is_fuzzy_ee,
+                            is_bad_fuzzy: is_bad_fuzzy(&alt, t.canonical),
+                            is_ng_drop: is_ng_drop(&alt, t.canonical),
+                        });
+                    }
+                }
             }
         }
     }

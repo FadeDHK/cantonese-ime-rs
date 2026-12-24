@@ -16,6 +16,8 @@ pub struct UserEntry {
 pub struct UserDb {
     #[serde(default)]
     pub entries: BTreeMap<String, UserEntry>,
+    #[serde(default)]
+    pub cleared_at: i64,
     /// Secondary zero-alloc lookup index keyed by canonical `code` -> `(text, count, last_used)`.
     #[serde(skip)]
     index: HashMap<String, Vec<(String, u32, i64)>>,
@@ -26,6 +28,8 @@ pub struct UserDb {
     path: Option<PathBuf>,
     #[serde(skip)]
     dirty: bool,
+    #[serde(skip)]
+    just_flushed: bool,
     #[serde(skip)]
     pending_writes: usize,
     #[serde(skip)]
@@ -300,6 +304,16 @@ impl UserDb {
 
     /// Clear all learned phrase frequencies and personal bigrams, persisting immediately.
     pub fn clear_all(&mut self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.clear_all_at(now);
+    }
+
+    /// Clear all entries and advance `cleared_at` so stale merges/sync snapshots cannot resurrect them.
+    pub fn clear_all_at(&mut self, ts: i64) {
+        self.cleared_at = self.cleared_at.max(ts);
         self.entries.clear();
         self.index.clear();
         self.bigram_index.clear();
@@ -333,8 +347,13 @@ impl UserDb {
         };
         self.save_to(&path)?;
         self.dirty = false;
+        self.just_flushed = true;
         self.pending_writes = 0;
         Ok(())
+    }
+
+    pub fn take_just_flushed(&mut self) -> bool {
+        std::mem::replace(&mut self.just_flushed, false)
     }
 
     pub fn save_if_dirty(&mut self) -> Result<(), String> {
@@ -342,20 +361,25 @@ impl UserDb {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("userdb mkdir error: {e}"))?;
-        }
         let data = serde_json::to_string(self).map_err(|e| format!("userdb json: {e}"))?;
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        fs::write(&tmp, data).map_err(|e| format!("userdb write: {e}"))?;
-        fs::rename(&tmp, path).map_err(|e| format!("userdb rename: {e}"))?;
-        Ok(())
+        crate::fs_util::atomic_write(path, data.as_bytes(), false)
     }
 
-    /// Merge another device's `UserDb` taking `max(count)` and `max(last_used)`.
-    pub fn merge_from(&mut self, other: &UserDb) {
+    fn merge_inner(&mut self, other: &UserDb, mark_dirty: bool) {
         let mut changed = false;
+        let effective_clear = self.cleared_at.max(other.cleared_at);
+        if effective_clear > self.cleared_at {
+            self.cleared_at = effective_clear;
+            let before = self.entries.len();
+            self.entries.retain(|_, e| e.last_used > effective_clear);
+            if self.entries.len() != before {
+                changed = true;
+            }
+        }
         for (k, oe) in &other.entries {
+            if oe.last_used <= effective_clear {
+                continue;
+            }
             let e = self.entries.entry(k.clone()).or_default();
             if oe.count > e.count || oe.last_used > e.last_used {
                 e.count = e.count.max(oe.count);
@@ -365,26 +389,22 @@ impl UserDb {
         }
         if changed {
             self.rebuild_index();
-            self.dirty = true;
-            self.pending_writes = self.pending_writes.saturating_add(1);
+            if mark_dirty {
+                self.dirty = true;
+                self.pending_writes = self.pending_writes.saturating_add(1);
+            }
         }
+    }
+
+    /// Merge another device's `UserDb` taking `max(count)` and `max(last_used)` while respecting `cleared_at`.
+    pub fn merge_from(&mut self, other: &UserDb) {
+        self.merge_inner(other, true);
     }
 
     /// Merge updates already persisted on disk by another process (e.g. background cloud sync)
     /// without marking `self.dirty`, avoiding cross-process write loops.
     pub fn merge_from_disk_snapshot(&mut self, other: &UserDb) {
-        let mut changed = false;
-        for (k, oe) in &other.entries {
-            let e = self.entries.entry(k.clone()).or_default();
-            if oe.count > e.count || oe.last_used > e.last_used {
-                e.count = e.count.max(oe.count);
-                e.last_used = e.last_used.max(oe.last_used);
-                changed = true;
-            }
-        }
-        if changed {
-            self.rebuild_index();
-        }
+        self.merge_inner(other, false);
     }
 
     /// Conflict-free Win+Mac sync: write `{device_id}.userdb.json` into `sync_dir`,
@@ -485,5 +505,30 @@ mod tests {
         assert_eq!(local.entries["m goi\t唔該"].count, 3);
         assert_eq!(local.entries["m goi\t唔該"].last_used, 300);
         assert_eq!(local.entries["ji gaa\t而家"].count, 1);
+    }
+
+    #[test]
+    fn cleared_at_prevents_resurrection_on_merge_and_disk_snapshot() {
+        let mut local = UserDb::in_memory();
+        local.record("m goi", "唔該", 100);
+        local.record("ji gaa", "而家", 250);
+        local.clear_all_at(200);
+        assert_eq!(local.cleared_at, 200);
+        assert!(local.entries.is_empty());
+        local.dirty = false;
+
+        let mut stale = UserDb::in_memory();
+        stale.record("m goi", "唔該", 150);
+        stale.record("hou", "好", 250);
+        local.merge_from_disk_snapshot(&stale);
+        assert!(!local.dirty);
+        assert!(!local.entries.contains_key("m goi\t唔該"));
+        assert_eq!(local.entries["hou\t好"].count, 1);
+
+        let mut cleared_remote = UserDb::in_memory();
+        cleared_remote.clear_all_at(300);
+        local.merge_from(&cleared_remote);
+        assert_eq!(local.cleared_at, 300);
+        assert!(local.entries.is_empty());
     }
 }

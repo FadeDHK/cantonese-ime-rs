@@ -253,6 +253,43 @@ impl Engine {
         let _ = self.userdb.flush();
     }
 
+    pub fn take_userdb_flushed(&mut self) -> bool {
+        self.userdb.take_just_flushed()
+    }
+
+    pub fn shift_switch_enabled(&self) -> bool {
+        self.config.shift_switch
+    }
+
+    /// Directly commit the candidate at `page_index` on the current page without synthetic key events.
+    pub fn select_page_candidate(&mut self, page_index: usize) -> ActionResponse {
+        let page_size = self.config.page_size.max(1);
+        let page_start = (self.highlighted / page_size) * page_size;
+        let idx = page_start + page_index;
+        let action = if idx < self.candidates.len() {
+            self.commit_candidate(idx)
+        } else {
+            EngineAction {
+                handled: false,
+                commit_text: None,
+            }
+        };
+        self.make_response(action)
+    }
+
+    /// Directly turn the candidate page without synthetic PageUp/PageDown key events.
+    pub fn page_move(&mut self, next: bool) -> ActionResponse {
+        if next {
+            self.next_page();
+        } else {
+            self.prev_page();
+        }
+        self.make_response(EngineAction {
+            handled: true,
+            commit_text: None,
+        })
+    }
+
     /// Reload `config.json` from `user_dir` and refresh current candidate state live.
     pub fn reload_config(&mut self) -> ActionResponse {
         if let Some(dir) = &self.user_dir {

@@ -25,7 +25,7 @@ use windows::Win32::UI::TextServices::{
     TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TOOLTIP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyMenu, GetCursorPos,
+    AppendMenuW, CopyIcon, CreateIconIndirect, CreatePopupMenu, DestroyMenu, GetCursorPos,
     GetForegroundWindow, SetForegroundWindow, TrackPopupMenuEx, HICON, ICONINFO, MF_SEPARATOR,
     MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
 };
@@ -241,9 +241,8 @@ impl ITfLangBarItemButton_Impl for LangBarButton_Impl {
 
     fn GetIcon(&self) -> Result<HICON> {
         let ascii = self.shared.ascii_mode.load(Ordering::Relaxed);
-        let glyph = if ascii { "英" } else { "中" };
-        let light_taskbar = is_system_light_theme();
-        let icon = create_glyph_icon(glyph, light_taskbar);
+        let light_taskbar = is_system_light_theme_cached();
+        let icon = cached_glyph_icon(ascii, light_taskbar);
         if icon.0.is_null() {
             Err(E_FAIL.into())
         } else {
@@ -317,6 +316,68 @@ fn unadvise_langbar_sink(slot_cell: &RefCell<LangBarSinkSlot>, dwcookie: u32) ->
         }
     }
     Ok(())
+}
+
+struct IconCache {
+    light_taskbar: bool,
+    checked_at: Option<std::time::Instant>,
+    zh_light: isize,
+    zh_dark: isize,
+    en_light: isize,
+    en_dark: isize,
+}
+
+static ICON_CACHE: std::sync::OnceLock<std::sync::Mutex<IconCache>> = std::sync::OnceLock::new();
+
+fn icon_cache() -> &'static std::sync::Mutex<IconCache> {
+    ICON_CACHE.get_or_init(|| {
+        std::sync::Mutex::new(IconCache {
+            light_taskbar: false,
+            checked_at: None,
+            zh_light: 0,
+            zh_dark: 0,
+            en_light: 0,
+            en_dark: 0,
+        })
+    })
+}
+
+fn is_system_light_theme_cached() -> bool {
+    if let Ok(mut c) = icon_cache().lock() {
+        let fresh = c
+            .checked_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5));
+        if fresh {
+            return c.light_taskbar;
+        }
+        let val = is_system_light_theme();
+        c.light_taskbar = val;
+        c.checked_at = Some(std::time::Instant::now());
+        return val;
+    }
+    is_system_light_theme()
+}
+
+fn cached_glyph_icon(ascii: bool, light_taskbar: bool) -> HICON {
+    let base_raw = if let Ok(mut c) = icon_cache().lock() {
+        let slot = match (ascii, light_taskbar) {
+            (false, true) => &mut c.zh_light,
+            (false, false) => &mut c.zh_dark,
+            (true, true) => &mut c.en_light,
+            (true, false) => &mut c.en_dark,
+        };
+        if *slot == 0 {
+            let h = create_glyph_icon(if ascii { "英" } else { "中" }, light_taskbar);
+            *slot = h.0 as isize;
+        }
+        *slot
+    } else {
+        0
+    };
+    if base_raw == 0 {
+        return create_glyph_icon(if ascii { "英" } else { "中" }, light_taskbar);
+    }
+    unsafe { CopyIcon(HICON(base_raw as *mut c_void)).unwrap_or_default() }
 }
 
 fn is_system_light_theme() -> bool {

@@ -19,6 +19,7 @@ mod win_tray {
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
     use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::Input::Ime::{ImmDisableIME, ImmDisableTextFrameService};
     use windows::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
         NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
@@ -80,6 +81,10 @@ mod win_tray {
         !SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
     }
 
+    fn file_mtime(path: &std::path::Path) -> Option<SystemTime> {
+        std::fs::metadata(path).ok()?.modified().ok()
+    }
+
     fn spawn_auto_sync_loop() {
         let _ = std::thread::Builder::new()
             .name("jyutime-auto-sync".to_string())
@@ -88,16 +93,32 @@ mod win_tray {
                     return;
                 }
                 let mut last_attempt_epoch: i64 = 0;
+                let mut cached_cfg_mt: Option<SystemTime> = None;
+                let mut cached_cfg = ime_core::Config::default();
+                let mut cfg_loaded = false;
+                let mut cached_tok_mt: Option<SystemTime> = None;
+                let mut cached_connected = false;
                 loop {
                     let dir = user_dir();
-                    let cfg = ime_core::Config::load_or_default(&dir.join("config.json"));
-                    let has_cloud = ime_core::gdrive::status(&dir).connected;
-                    let has_folder = cfg
+                    let cfg_path = dir.join("config.json");
+                    let cfg_mt = file_mtime(&cfg_path);
+                    if !cfg_loaded || cfg_mt != cached_cfg_mt {
+                        cached_cfg = ime_core::Config::load_or_default(&cfg_path);
+                        cached_cfg_mt = cfg_mt;
+                        cfg_loaded = true;
+                    }
+                    let tok_path = dir.join("gdrive_token.json");
+                    let tok_mt = file_mtime(&tok_path);
+                    if tok_mt != cached_tok_mt {
+                        cached_connected = ime_core::gdrive::status(&dir).connected;
+                        cached_tok_mt = tok_mt;
+                    }
+                    let has_folder = cached_cfg
                         .sync_dir
                         .as_ref()
                         .is_some_and(|p| !p.as_os_str().is_empty());
-                    if cfg.auto_sync_enabled && (has_cloud || has_folder) {
-                        let interval = cfg.auto_sync_interval_secs.max(60) as i64;
+                    if cached_cfg.auto_sync_enabled && (cached_connected || has_folder) {
+                        let interval = cached_cfg.auto_sync_interval_secs.max(60) as i64;
                         let now = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_secs() as i64)
@@ -110,7 +131,7 @@ mod win_tray {
                             run_sync_once(true);
                         }
                     }
-                    if !sleep_interruptible(10) {
+                    if !sleep_interruptible(15) {
                         break;
                     }
                 }
@@ -311,6 +332,9 @@ mod win_tray {
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 return;
             }
+            // Prevent the tray process from loading its own TSF DLL (~18 MB WS savings).
+            let _ = ImmDisableIME(u32::MAX);
+            let _ = ImmDisableTextFrameService(u32::MAX);
 
             let hmod = GetModuleHandleW(None).unwrap_or_default();
             let hinst = HINSTANCE(hmod.0);

@@ -4,6 +4,7 @@ pub mod custom_words;
 pub mod dict;
 pub mod engine;
 pub mod english;
+pub(crate) mod fs_util;
 pub mod gdrive;
 pub mod hk_priority;
 pub mod predict;

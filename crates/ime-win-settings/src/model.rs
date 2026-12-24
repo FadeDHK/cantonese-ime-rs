@@ -529,7 +529,7 @@ pub fn resolve_app_display_name(app_id: &str) -> String {
     if let Some(stripped) = app_id.strip_suffix(".exe").or_else(|| app_id.strip_suffix(".EXE")) {
         return stripped.to_string();
     }
-    app_id.split('.').last().unwrap_or(app_id).to_string()
+    app_id.split('.').next_back().unwrap_or(app_id).to_string()
 }
 
 #[cfg(target_os = "windows")]
@@ -543,8 +543,10 @@ fn list_running_exe_names() -> Vec<String> {
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return Vec::new();
         };
-        let mut entry = PROCESSENTRY32W::default();
-        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
         if Process32FirstW(snap, &mut entry).is_ok() {
             loop {
                 let len = entry

@@ -8,7 +8,7 @@ use ime_core::{ActionResponse, CompiledBundle, Config, Engine, KeyCode, UserDb};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use windows::core::{implement, w, AsImpl, IUnknownImpl, Interface, Result, VARIANT};
 use windows::Win32::Foundation::{
@@ -27,8 +27,8 @@ use windows::Win32::UI::TextServices::{
     ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemButton, ITfLangBarItemMgr, ITfRange,
     ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl,
     ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, TF_AE_NONE, TF_ANCHOR_END,
-    TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
-    TF_IAS_QUERYONLY, TF_INVALID_COOKIE, TF_SELECTION, TF_SELECTIONSTYLE,
+    TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE,
+    TF_ES_SYNC, TF_IAS_QUERYONLY, TF_INVALID_COOKIE, TF_SELECTION, TF_SELECTIONSTYLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
@@ -153,9 +153,32 @@ fn get_appdata_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+type BundleCacheEntry = (PathBuf, Option<SystemTime>, Arc<CompiledBundle>);
+static BUNDLE_CACHE: OnceLock<RwLock<Option<BundleCacheEntry>>> = OnceLock::new();
+
+fn load_shared_bundle(dat: &Path, force_reload: bool) -> std::result::Result<Arc<CompiledBundle>, String> {
+    let mt = file_mtime(dat);
+    let cache = BUNDLE_CACHE.get_or_init(|| RwLock::new(None));
+    if !force_reload {
+        if let Ok(guard) = cache.read() {
+            if let Some((ref p, cached_mt, ref bundle)) = *guard {
+                if p == dat && cached_mt == mt {
+                    return Ok(bundle.clone());
+                }
+            }
+        }
+    }
+    let bundle = Arc::new(CompiledBundle::load_from_file(dat)?);
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some((dat.to_path_buf(), mt, bundle.clone()));
+    }
+    Ok(bundle)
+}
+
 pub(crate) fn trace_log(msg: &str) {
-    let flag = get_appdata_dir().join("debug.flag");
-    if !flag.is_file() {
+    let enabled = *TRACE_ENABLED.get_or_init(|| get_appdata_dir().join("debug.flag").is_file());
+    if !enabled {
         return;
     }
     let log_path = std::env::temp_dir().join("jyutime_tsf_trace.log");
@@ -375,11 +398,14 @@ impl ProcessorState {
         let mut toggled_from_bar = false;
         let hinst = self.hinstance;
         let now = Instant::now();
-        let should_poll_fs = now.duration_since(self.last_fs_check) >= Duration::from_millis(300)
-            || self
-                .langbar_shared
-                .as_ref()
-                .is_some_and(|s| s.pending_reload.load(Ordering::Relaxed));
+        let pending_reload = self
+            .langbar_shared
+            .as_ref()
+            .is_some_and(|s| s.pending_reload.load(Ordering::Relaxed));
+        let is_composing = self.engine.as_ref().is_some_and(|e| e.is_composing());
+        let should_poll_fs = pending_reload
+            || (!is_composing
+                && now.duration_since(self.last_fs_check) >= Duration::from_millis(1500));
 
         if let Some(eng) = self.engine.as_mut() {
             if should_poll_fs {
@@ -394,8 +420,8 @@ impl ProcessorState {
                 if deployed {
                     self.deploy_mtime = dep_mt;
                     let dat = get_module_dir(hinst).join("jyutime.dat");
-                    if let Ok(bundle) = CompiledBundle::load_from_file(&dat) {
-                        eng.reload_dictionary(Arc::new(bundle));
+                    if let Ok(bundle) = load_shared_bundle(&dat, true) {
+                        eng.reload_dictionary(bundle);
                     }
                 }
 
@@ -495,7 +521,7 @@ impl JyutTextService {
     fn init_engine(hinstance: HINSTANCE) -> Option<Engine> {
         let dir = get_module_dir(hinstance);
         let dat = dir.join("jyutime.dat");
-        let bundle = match CompiledBundle::load_from_file(&dat) {
+        let bundle = match load_shared_bundle(&dat, false) {
             Ok(b) => b,
             Err(e) => {
                 trace_log(&format!(
@@ -508,11 +534,69 @@ impl JyutTextService {
         let user_dir = get_appdata_dir();
         let cfg = Config::load_or_default(&user_dir.join("config.json"));
         let udb = UserDb::load_or_create(user_dir.join("userdb.json"));
-        Some(Engine::new(Arc::new(bundle), cfg, udb).with_user_dir(user_dir))
+        Some(Engine::new(bundle, cfg, udb).with_user_dir(user_dir))
     }
 }
 
+pub(crate) unsafe fn dispatch_ui_select(service_ptr: usize, page_idx: usize) {
+    let svc: &JyutTextService_Impl = &*(service_ptr as *const JyutTextService_Impl);
+    svc.handle_ui_select(page_idx);
+}
+
+pub(crate) unsafe fn dispatch_ui_page(service_ptr: usize, next: bool) {
+    let svc: &JyutTextService_Impl = &*(service_ptr as *const JyutTextService_Impl);
+    svc.handle_ui_page(next);
+}
+
 impl JyutTextService_Impl {
+    fn handle_ui_select(&self, page_idx: usize) {
+        let (tm, resp) = {
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            let tm = st.thread_mgr.clone();
+            let (resp, flushed) = {
+                let Some(eng) = st.engine.as_mut() else {
+                    return;
+                };
+                let r = eng.select_page_candidate(page_idx);
+                (r, eng.take_userdb_flushed())
+            };
+            if flushed {
+                st.userdb_mtime = file_mtime(&st.user_dir.join("userdb.json"));
+            }
+            (tm, resp)
+        };
+        if !resp.handled {
+            return;
+        }
+        if let Some(ref tm) = tm {
+            if let Some(ctx) = focused_context(tm) {
+                let sink: ITfCompositionSink = self.to_interface();
+                self.apply_response(&ctx, &resp, sink);
+            }
+        }
+    }
+
+    fn handle_ui_page(&self, next: bool) {
+        let (tm, resp) = {
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            let tm = st.thread_mgr.clone();
+            let Some(eng) = st.engine.as_mut() else {
+                return;
+            };
+            let r = eng.page_move(next);
+            (tm, r)
+        };
+        if let Some(ref tm) = tm {
+            if let Some(ctx) = focused_context(tm) {
+                let sink: ITfCompositionSink = self.to_interface();
+                self.apply_response(&ctx, &resp, sink);
+            }
+        }
+    }
     fn try_dismiss_prediction_on_return(&self, is_repeat: bool) -> bool {
         let mods = crate::keys::current_modifiers();
         if mods.shift || mods.has_shortcut_mod() {
@@ -566,7 +650,18 @@ impl JyutTextService_Impl {
             let tm = st.thread_mgr.clone();
             let tid = st.client_id;
             let rect = st.last_valid_rect;
-            let r = st.engine.as_mut().map(|e| e.handle_shift_tap());
+            let r = st.engine.as_mut().and_then(|e| {
+                if !e.shift_switch_enabled() {
+                    return None;
+                }
+                let prev = e.state().ascii_mode;
+                let resp = e.handle_shift_tap();
+                if resp.state.ascii_mode == prev && resp.commit_text.is_none() {
+                    None
+                } else {
+                    Some(resp)
+                }
+            });
             (h, tm, tid, r, rect)
         };
         let Some(r) = resp else {
@@ -615,6 +710,16 @@ impl JyutTextService_Impl {
             };
             (st.hinstance, st.composition.clone(), st.client_id)
         };
+        let cursor_utf16: i32 = if resp.state.is_prediction || resp.state.preedit.is_empty() {
+            0
+        } else {
+            resp.state
+                .preedit
+                .chars()
+                .take(resp.state.cursor_pos)
+                .map(|c| c.len_utf16())
+                .sum::<usize>() as i32
+        };
         let session = CompositionEditSession {
             context: context.clone(),
             existing: existing_comp,
@@ -625,6 +730,7 @@ impl JyutTextService_Impl {
             } else {
                 resp.state.preedit.clone()
             },
+            cursor_utf16,
             out_comp: RefCell::new(None),
             out_rect: RefCell::new(RECT::default()),
         };
@@ -745,14 +851,18 @@ impl ITfTextInputProcessor_Impl for JyutTextService_Impl {
             }
         }
         set_open_close_compartment(tm, tid, !initial_ascii);
-        install_thread_hook(self as *const JyutTextService_Impl as usize);
+        let svc_ptr = self as *const JyutTextService_Impl as usize;
+        let _ = ui::ensure_window(hinst);
+        ui::set_service_ptr(svc_ptr);
+        install_thread_hook(svc_ptr);
         Ok(())
     }
 
     fn Deactivate(&self) -> Result<()> {
         trace_log("Deactivate");
         uninstall_thread_hook(self as *const JyutTextService_Impl as usize);
-        ui::hide_window();
+        ui::set_service_ptr(0);
+        ui::destroy_window();
         let (tm, tid, cookie, lb_item) = {
             let Ok(mut st) = self.state.try_borrow_mut() else {
                 return Ok(());
@@ -841,7 +951,7 @@ impl ITfKeyEventSink_Impl for JyutTextService_Impl {
                     let eat = eng.would_consume_key(&ev);
                     let hide = if !eat
                         && !eng.is_composing()
-                        && !eng.state().ascii_mode
+                        && (eng.state().is_prediction || ui::is_candidate_visible())
                         && !matches!(ev.code, KeyCode::Unknown)
                     {
                         let _ = eng.reset();
@@ -913,10 +1023,17 @@ impl ITfKeyEventSink_Impl for JyutTextService_Impl {
                 let _ = eng.reset();
                 (true, None)
             } else {
-                let Some(eng) = st.engine.as_mut() else {
-                    return Ok(BOOL(0));
+                let (r, flushed) = {
+                    let Some(eng) = st.engine.as_mut() else {
+                        return Ok(BOOL(0));
+                    };
+                    let r = eng.process_key(ev);
+                    (r, eng.take_userdb_flushed())
                 };
-                (false, Some(eng.process_key(ev)))
+                if flushed {
+                    st.userdb_mtime = file_mtime(&st.user_dir.join("userdb.json"));
+                }
+                (false, Some(r))
             }
         };
         if dismiss_only {
@@ -1092,8 +1209,29 @@ struct CompositionEditSession {
     sink: ITfCompositionSink,
     commit_text: Option<String>,
     preedit: String,
+    cursor_utf16: i32,
     out_comp: RefCell<Option<ITfComposition>>,
     out_rect: RefCell<RECT>,
+}
+
+unsafe fn move_caret_to_offset(context: &ITfContext, ec: u32, range: &ITfRange, utf16_offset: i32) {
+    if let Ok(caret) = range.Clone() {
+        let _ = caret.Collapse(ec, TF_ANCHOR_START);
+        if utf16_offset > 0 {
+            let mut shifted = 0i32;
+            let _ = caret.ShiftEnd(ec, utf16_offset, &mut shifted, std::ptr::null());
+            let _ = caret.Collapse(ec, TF_ANCHOR_END);
+        }
+        let mut sel = [TF_SELECTION {
+            range: std::mem::ManuallyDrop::new(Some(caret)),
+            style: TF_SELECTIONSTYLE {
+                ase: TF_AE_NONE,
+                fInterimChar: BOOL(0),
+            },
+        }];
+        let _ = context.SetSelection(ec, &sel);
+        let _ = std::mem::ManuallyDrop::take(&mut sel[0].range);
+    }
 }
 
 unsafe fn move_caret_to_end(context: &ITfContext, ec: u32, range: &ITfRange) {
@@ -1183,6 +1321,7 @@ impl ITfEditSession_Impl for CompositionEditSession_Impl {
                     if let Ok(range) = comp.GetRange() {
                         if range.SetText(ec, 0, &w).is_ok() {
                             capture_range_rect(&self.context, ec, &range, &self.out_rect);
+                            move_caret_to_offset(&self.context, ec, &range, self.cursor_utf16);
                             updated = true;
                         }
                     }
@@ -1201,6 +1340,7 @@ impl ITfEditSession_Impl for CompositionEditSession_Impl {
                                 if let Ok(crange) = comp.GetRange() {
                                     if crange.SetText(ec, 0, &w).is_ok() {
                                         capture_range_rect(&self.context, ec, &crange, &self.out_rect);
+                                        move_caret_to_offset(&self.context, ec, &crange, self.cursor_utf16);
                                     }
                                 }
                                 active = Some(comp);

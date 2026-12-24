@@ -68,7 +68,7 @@ impl FluentPalette {
                 text_secondary: Color32::from_rgb(0x5F, 0x5F, 0x5F),
                 accent,
                 accent_hover,
-                accent_text: Color32::WHITE,
+                accent_text: if is_light_color(accent) { Color32::BLACK } else { Color32::WHITE },
                 nav_selected_bg: Color32::from_rgb(0xE5, 0xE5, 0xE5),
                 danger: Color32::from_rgb(0xC4, 0x2B, 0x1C),
                 success: Color32::from_rgb(0x0F, 0x7B, 0x0F),
@@ -249,25 +249,33 @@ fn detect_accent_color(is_dark: bool) -> Color32 {
     let status = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
-            w!("Software\\Microsoft\\Windows\\DWM"),
-            w!("ColorizationColor"),
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"),
+            w!("AccentColorMenu"),
             RRF_RT_REG_DWORD,
             None,
             Some(&mut val as *mut u32 as *mut c_void),
             Some(&mut size),
         )
     };
-    if status.is_ok() {
-        let r = ((val >> 16) & 0xFF) as u8;
+    if status.is_ok() && (val & 0x00FF_FFFF) != 0 {
+        let r = (val & 0xFF) as u8;
         let g = ((val >> 8) & 0xFF) as u8;
-        let b = (val & 0xFF) as u8;
+        let b = ((val >> 16) & 0xFF) as u8;
+        let sat = r.max(g).max(b) - r.min(g).min(b);
         let base = Color32::from_rgb(r, g, b);
-        if is_dark && !is_light_color(base) {
-            lighten(base, 0.25)
-        } else {
-            base
+        if sat >= 36 {
+            if is_dark {
+                return if is_light_color(base) {
+                    base
+                } else {
+                    lighten(base, 0.32)
+                };
+            } else if !is_light_color(base) {
+                return base;
+            }
         }
-    } else if is_dark {
+    }
+    if is_dark {
         Color32::from_rgb(0x60, 0xCD, 0xFF)
     } else {
         Color32::from_rgb(0x00, 0x67, 0xC0)

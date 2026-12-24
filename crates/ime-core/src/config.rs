@@ -174,9 +174,7 @@ impl Config {
             fs::create_dir_all(parent).map_err(|e| format!("建立設定目錄失敗：{e}"))?;
         }
         let s = serde_json::to_string_pretty(self).map_err(|e| format!("序列化設定失敗：{e}"))?;
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        fs::write(&tmp, s).map_err(|e| format!("寫入設定失敗：{e}"))?;
-        fs::rename(&tmp, path).map_err(|e| format!("更新設定失敗：{e}"))
+        crate::fs_util::atomic_write(path, s.as_bytes(), false)
     }
 
     pub fn to_synced_prefs(&self) -> SyncedPrefs {

@@ -555,10 +555,6 @@ impl JyutSettingsApp {
                         }
                     });
                 });
-                if !self.vm.status_message.is_empty() {
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(&self.vm.status_message).size(12.0).color(p.text_secondary));
-                }
             });
         });
     }

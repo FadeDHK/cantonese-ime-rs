@@ -167,17 +167,9 @@ pub fn load_token(user_dir: &Path) -> Option<GDriveToken> {
 }
 
 pub fn save_token(user_dir: &Path, token: &GDriveToken) -> Result<(), String> {
-    fs::create_dir_all(user_dir).map_err(|e| format!("建立憑證目錄失敗：{e}"))?;
     let p = user_dir.join(TOKEN_FILE);
-    let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
     let data = serde_json::to_string_pretty(token).map_err(|e| format!("序列化憑證失敗：{e}"))?;
-    fs::write(&tmp, data).map_err(|e| format!("寫入憑證失敗：{e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, p).map_err(|e| format!("儲存憑證失敗：{e}"))
+    crate::fs_util::atomic_write(&p, data.as_bytes(), true)
 }
 
 pub fn read_last_sync(user_dir: &Path) -> Option<i64> {
@@ -187,12 +179,8 @@ pub fn read_last_sync(user_dir: &Path) -> Option<i64> {
 }
 
 pub fn write_last_sync(user_dir: &Path, epoch: i64) {
-    let _ = fs::create_dir_all(user_dir);
     let p = user_dir.join(LAST_SYNC_FILE);
-    let tmp = p.with_extension(format!("txt.{}.tmp", std::process::id()));
-    if fs::write(&tmp, epoch.to_string()).is_ok() {
-        let _ = fs::rename(&tmp, p);
-    }
+    let _ = crate::fs_util::atomic_write(&p, epoch.to_string().as_bytes(), false);
 }
 
 pub fn read_sync_status(user_dir: &Path) -> Option<String> {
@@ -203,12 +191,8 @@ pub fn read_sync_status(user_dir: &Path) -> Option<String> {
 }
 
 pub fn write_sync_status(user_dir: &Path, msg: &str) {
-    let _ = fs::create_dir_all(user_dir);
     let p = user_dir.join(SYNC_STATUS_FILE);
-    let tmp = p.with_extension(format!("txt.{}.tmp", std::process::id()));
-    if fs::write(&tmp, msg).is_ok() {
-        let _ = fs::rename(&tmp, p);
-    }
+    let _ = crate::fs_util::atomic_write(&p, msg.as_bytes(), false);
 }
 
 pub fn logout(user_dir: &Path) {
@@ -389,18 +373,41 @@ fn fetch_user_email(access_token: &str) -> Result<String, String> {
         .ok_or_else(|| "找不到 email 欄位。".to_string())
 }
 
+enum DriveErr {
+    Unauthorized(String),
+    Other(String),
+}
+
+impl DriveErr {
+    fn from_ureq(prefix: &str, err: ureq::Error) -> Self {
+        match err {
+            ureq::Error::Status(401, _) => {
+                Self::Unauthorized(format!("{prefix}：HTTP 401 未授權"))
+            }
+            other => Self::Other(format!("{prefix}：{other}")),
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::Unauthorized(m) | Self::Other(m) => m,
+        }
+    }
+}
+
 fn ensure_valid_token(
     user_dir: &Path,
     client_id: &str,
     client_secret: Option<&str>,
+    force_refresh: bool,
 ) -> Result<GDriveToken, String> {
     let mut tok = load_token(user_dir)
         .ok_or_else(|| "尚未登入 Google 帳號。".to_string())?;
-    if tok.expires_at > now_epoch() + 60 && !tok.access_token.is_empty() {
+    if !force_refresh && tok.expires_at > now_epoch() + 60 && !tok.access_token.is_empty() {
         return Ok(tok);
     }
     let Some(ref rt) = tok.refresh_token else {
-        return Err("Google 登入憑證已過期，請重新登入。".to_string());
+        return Err("Google 登入憑證已過期，請重新登入 Google Drive。".to_string());
     };
     let mut form: Vec<(&str, &str)> = vec![
         ("client_id", client_id.trim()),
@@ -410,10 +417,21 @@ fn ensure_valid_token(
     if let Some(sec) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
         form.push(("client_secret", sec));
     }
-    let resp_json: serde_json::Value = ureq::post("https://oauth2.googleapis.com/token")
+    let resp = match ureq::post("https://oauth2.googleapis.com/token")
         .timeout(Duration::from_secs(20))
         .send_form(&form)
-        .map_err(|e| format!("更新 Google 權杖失敗：{e}"))?
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code @ (400 | 401), r)) => {
+            let body = r.into_string().unwrap_or_default();
+            if body.contains("invalid_grant") || code == 400 || code == 401 {
+                return Err("Google 登入授權已過期或已撤銷，請重新登入 Google Drive。".to_string());
+            }
+            return Err(format!("更新 Google 權杖失敗：HTTP {code}"));
+        }
+        Err(e) => return Err(format!("更新 Google 權杖失敗：{e}")),
+    };
+    let resp_json: serde_json::Value = resp
         .into_json()
         .map_err(|e| format!("解析更新權杖失敗：{e}"))?;
     tok.access_token = resp_json["access_token"]
@@ -425,16 +443,16 @@ fn ensure_valid_token(
     Ok(tok)
 }
 
-fn list_app_files(agent: &ureq::Agent, access_token: &str) -> Result<HashMap<String, String>, String> {
+fn list_app_files(agent: &ureq::Agent, access_token: &str) -> Result<HashMap<String, String>, DriveErr> {
     let url = "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=trashed%3Dfalse&fields=files(id,name)&pageSize=20";
     let val: serde_json::Value = agent
         .get(url)
         .set("Authorization", &format!("Bearer {access_token}"))
         .timeout(Duration::from_secs(20))
         .call()
-        .map_err(|e| format!("查詢 Google Drive 檔案失敗：{e}"))?
+        .map_err(|e| DriveErr::from_ureq("查詢 Google Drive 檔案失敗", e))?
         .into_json()
-        .map_err(|e| format!("解析檔案清單失敗：{e}"))?;
+        .map_err(|e| DriveErr::Other(format!("解析檔案清單失敗：{e}")))?;
     let mut map = HashMap::new();
     if let Some(arr) = val["files"].as_array() {
         for f in arr {
@@ -446,16 +464,16 @@ fn list_app_files(agent: &ureq::Agent, access_token: &str) -> Result<HashMap<Str
     Ok(map)
 }
 
-fn download_app_file(agent: &ureq::Agent, access_token: &str, file_id: &str) -> Result<String, String> {
+fn download_app_file(agent: &ureq::Agent, access_token: &str, file_id: &str) -> Result<String, DriveErr> {
     let url = format!("https://www.googleapis.com/drive/v3/files/{file_id}?alt=media");
     agent
         .get(&url)
         .set("Authorization", &format!("Bearer {access_token}"))
         .timeout(Duration::from_secs(30))
         .call()
-        .map_err(|e| format!("下載 Google Drive 檔案失敗：{e}"))?
+        .map_err(|e| DriveErr::from_ureq("下載 Google Drive 檔案失敗", e))?
         .into_string()
-        .map_err(|e| format!("讀取下載內容失敗：{e}"))
+        .map_err(|e| DriveErr::Other(format!("讀取下載內容失敗：{e}")))
 }
 
 fn upload_app_file(
@@ -464,7 +482,7 @@ fn upload_app_file(
     name: &str,
     json_content: &str,
     existing_id: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), DriveErr> {
     let boundary = "jyutime_boundary_2026";
     let metadata = if existing_id.is_some() {
         serde_json::json!({ "name": name }).to_string()
@@ -483,7 +501,7 @@ fn upload_app_file(
             .set("Content-Type", &ct)
             .timeout(Duration::from_secs(30))
             .send_string(&body)
-            .map_err(|e| format!("更新 Google Drive 檔案失敗：{e}"))?;
+            .map_err(|e| DriveErr::from_ureq("更新 Google Drive 檔案失敗", e))?;
     } else {
         let url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart";
         agent
@@ -492,13 +510,14 @@ fn upload_app_file(
             .set("Content-Type", &ct)
             .timeout(Duration::from_secs(30))
             .send_string(&body)
-            .map_err(|e| format!("上傳 Google Drive 檔案失敗：{e}"))?;
+            .map_err(|e| DriveErr::from_ureq("上傳 Google Drive 檔案失敗", e))?;
     }
     Ok(())
 }
 
 /// Perform full sync I/O on cloned snapshots with NO `Engine` lock held.
 /// Reuses one `ureq::Agent` (TLS keep-alive), lists `appDataFolder` in a single request,
+/// retries once after force-refreshing the token on HTTP 401,
 /// and skips redundant uploads when serialized JSON matches remote contents.
 pub fn sync_snapshot_io(
     user_dir: Option<&Path>,
@@ -511,13 +530,26 @@ pub fn sync_snapshot_io(
         if load_token(dir).is_some() {
             if let Some(cid) = effective_client_id(config.gdrive_client_id.as_deref()) {
                 let csec = effective_client_secret(config.gdrive_client_secret.as_deref());
-                let tok = ensure_valid_token(dir, &cid, csec.as_deref())?;
-                return sync_via_gdrive_snapshot(
+                let tok = ensure_valid_token(dir, &cid, csec.as_deref(), false)?;
+                return match sync_via_gdrive_snapshot(
                     &tok.access_token,
                     config,
                     userdb.clone(),
                     custom_words.clone(),
-                );
+                ) {
+                    Ok(outcome) => Ok(outcome),
+                    Err(DriveErr::Unauthorized(_)) => {
+                        let refreshed = ensure_valid_token(dir, &cid, csec.as_deref(), true)?;
+                        sync_via_gdrive_snapshot(
+                            &refreshed.access_token,
+                            config,
+                            userdb.clone(),
+                            custom_words.clone(),
+                        )
+                        .map_err(|e| e.into_message())
+                    }
+                    Err(e) => Err(e.into_message()),
+                };
             }
         }
     }
@@ -558,7 +590,7 @@ fn sync_via_gdrive_snapshot(
     config: &Config,
     mut userdb: UserDb,
     mut custom_words: CustomWords,
-) -> Result<SyncIoOutcome, String> {
+) -> Result<SyncIoOutcome, DriveErr> {
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(20))
         .build();
@@ -569,15 +601,20 @@ fn sync_via_gdrive_snapshot(
     let udb_id = files.get(REMOTE_USERDB).map(|s| s.as_str());
     let mut remote_udb_raw: Option<String> = None;
     if let Some(id) = udb_id {
-        if let Ok(raw) = download_app_file(&agent, access_token, id) {
-            if let Ok(remote) = serde_json::from_str::<UserDb>(&raw) {
-                userdb.merge_from(&remote);
-                merged_userdb = 1;
+        match download_app_file(&agent, access_token, id) {
+            Ok(raw) => {
+                if let Ok(remote) = serde_json::from_str::<UserDb>(&raw) {
+                    userdb.merge_from(&remote);
+                    merged_userdb = 1;
+                }
+                remote_udb_raw = Some(raw);
             }
-            remote_udb_raw = Some(raw);
+            Err(e @ DriveErr::Unauthorized(_)) => return Err(e),
+            Err(_) => {}
         }
     }
-    let udb_json = serde_json::to_string(&userdb).map_err(|e| format!("序列化詞頻失敗：{e}"))?;
+    let udb_json = serde_json::to_string(&userdb)
+        .map_err(|e| DriveErr::Other(format!("序列化詞頻失敗：{e}")))?;
     let mut uploaded = 0usize;
     if remote_udb_raw.as_deref() != Some(udb_json.as_str()) {
         upload_app_file(&agent, access_token, REMOTE_USERDB, &udb_json, udb_id)?;
@@ -588,15 +625,19 @@ fn sync_via_gdrive_snapshot(
     let cw_id = files.get(REMOTE_CUSTOM).map(|s| s.as_str());
     let mut remote_cw_raw: Option<String> = None;
     if let Some(id) = cw_id {
-        if let Ok(raw) = download_app_file(&agent, access_token, id) {
-            if let Ok(remote) = serde_json::from_str::<CustomWords>(&raw) {
-                custom_words.merge_from(&remote);
+        match download_app_file(&agent, access_token, id) {
+            Ok(raw) => {
+                if let Ok(remote) = serde_json::from_str::<CustomWords>(&raw) {
+                    custom_words.merge_from(&remote);
+                }
+                remote_cw_raw = Some(raw);
             }
-            remote_cw_raw = Some(raw);
+            Err(e @ DriveErr::Unauthorized(_)) => return Err(e),
+            Err(_) => {}
         }
     }
-    let cw_json =
-        serde_json::to_string_pretty(&custom_words).map_err(|e| format!("序列化自訂詞條失敗：{e}"))?;
+    let cw_json = serde_json::to_string_pretty(&custom_words)
+        .map_err(|e| DriveErr::Other(format!("序列化自訂詞條失敗：{e}")))?;
     if remote_cw_raw.as_deref() != Some(cw_json.as_str()) {
         upload_app_file(&agent, access_token, REMOTE_CUSTOM, &cw_json, cw_id)?;
         uploaded += 1;
@@ -609,18 +650,22 @@ fn sync_via_gdrive_snapshot(
     let prefs_id = files.get(REMOTE_PREFS).map(|s| s.as_str());
     let mut remote_prefs_raw: Option<String> = None;
     if let Some(id) = prefs_id {
-        if let Ok(raw) = download_app_file(&agent, access_token, id) {
-            if let Ok(remote) = serde_json::from_str::<SyncedPrefs>(&raw) {
-                if local_cfg.apply_synced_prefs(&remote) {
-                    prefs_updated = true;
-                    synced_prefs = Some(remote);
+        match download_app_file(&agent, access_token, id) {
+            Ok(raw) => {
+                if let Ok(remote) = serde_json::from_str::<SyncedPrefs>(&raw) {
+                    if local_cfg.apply_synced_prefs(&remote) {
+                        prefs_updated = true;
+                        synced_prefs = Some(remote);
+                    }
                 }
+                remote_prefs_raw = Some(raw);
             }
-            remote_prefs_raw = Some(raw);
+            Err(e @ DriveErr::Unauthorized(_)) => return Err(e),
+            Err(_) => {}
         }
     }
     let prefs_json = serde_json::to_string_pretty(&local_cfg.to_synced_prefs())
-        .map_err(|e| format!("序列化偏好設定失敗：{e}"))?;
+        .map_err(|e| DriveErr::Other(format!("序列化偏好設定失敗：{e}")))?;
     if remote_prefs_raw.as_deref() != Some(prefs_json.as_str()) {
         upload_app_file(&agent, access_token, REMOTE_PREFS, &prefs_json, prefs_id)?;
         uploaded += 1;
@@ -686,9 +731,7 @@ fn sync_via_folder_snapshot(
     }
     let prefs_json = serde_json::to_string_pretty(&local_cfg.to_synced_prefs())
         .map_err(|e| format!("序列化偏好設定失敗：{e}"))?;
-    let tmp = prefs_path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(&tmp, prefs_json).map_err(|e| format!("寫入偏好設定失敗：{e}"))?;
-    fs::rename(&tmp, &prefs_path).map_err(|e| format!("更新偏好設定失敗：{e}"))?;
+    crate::fs_util::atomic_write(&prefs_path, prefs_json.as_bytes(), false)?;
 
     Ok(SyncIoOutcome {
         summary: SyncSummary {
@@ -785,6 +828,44 @@ mod tests {
 
         let merged_cw = CustomWords::load_or_create(user_dir.join("custom_words.json"));
         assert!(merged_cw.entries.iter().any(|e| e.code == "testcode" && e.text == "測試詞"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_user_dir_snapshot_preserves_clear_history() {
+        let base = std::env::temp_dir().join(format!(
+            "jyutime_gdrive_clear_test_{}_{}",
+            std::process::id(),
+            now_epoch()
+        ));
+        let user_dir = base.join("user");
+        let sync_dir = base.join("sync");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.sync_dir = Some(sync_dir.clone());
+        cfg.device_id = "win-clear".to_string();
+        cfg.save_to(&user_dir.join("config.json")).unwrap();
+
+        let mut remote_udb = UserDb::in_memory();
+        remote_udb.record("m goi", "唔該", 100);
+        remote_udb.record("ji gaa", "而家", 500);
+        remote_udb.save_to(&sync_dir.join("mac.userdb.json")).unwrap();
+
+        let mut local_udb = UserDb::load_or_create(user_dir.join("userdb.json"));
+        local_udb.record("m goi", "唔該", 100);
+        local_udb.clear_all_at(300);
+
+        let outcome = sync_user_dir_snapshot(&user_dir).expect("sync should succeed");
+        assert!(outcome.summary.ok);
+
+        let merged = UserDb::load_or_create(user_dir.join("userdb.json"));
+        assert_eq!(merged.cleared_at, 300);
+        assert!(!merged.entries.contains_key("m goi\t唔該"));
+        assert_eq!(merged.entries["ji gaa\t而家"].count, 1);
 
         let _ = fs::remove_dir_all(&base);
     }

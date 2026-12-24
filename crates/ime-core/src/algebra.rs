@@ -252,7 +252,11 @@ pub fn derive_untoned(untoned: &str, has_tone: bool) -> BTreeMap<String, bool> {
         });
         apply_derive(&mut forms, |x| {
             if let Some(p) = x.strip_suffix("eoi") {
-                return vec![(format!("{p}ui"), false), (format!("{p}eu"), false)];
+                return vec![
+                    (format!("{p}ui"), false),
+                    (format!("{p}eu"), false),
+                    (format!("{p}eui"), false),
+                ];
             }
             vec![]
         });
