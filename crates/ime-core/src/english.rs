@@ -31,8 +31,9 @@ pub fn lookup_english(
 
     // Exact uppercase single-letter "I" / "A"
     if len == 1 && (raw_input == "I" || raw_input == "A") {
-        for e in bundle.exact_english(&lower) {
-            let text = bundle.en_text(e);
+        for ei in bundle.exact_english_range(&lower) {
+            let e = bundle.read_english(ei);
+            let text = bundle.en_text(&e);
             if text == raw_input {
                 exact.push(EnglishMatch {
                     text: text.to_string(),
@@ -45,12 +46,13 @@ pub fn lookup_english(
     }
 
     // Check exact matches
-    for e in bundle.exact_english(&lower) {
+    for ei in bundle.exact_english_range(&lower) {
         if len == 1 {
             continue;
         }
         if len >= 3 || has_upper {
-            let text = bundle.en_text(e);
+            let e = bundle.read_english(ei);
+            let text = bundle.en_text(&e);
             let case_bonus = if text == raw_input { 10_000 } else { 0 };
             exact.push(EnglishMatch {
                 text: text.to_string(),
@@ -67,8 +69,8 @@ pub fn lookup_english(
     // Check prefix completions (only for >= 4 letters or uppercase input)
     if len >= 4 || (len >= 2 && has_upper) {
         for e in bundle.prefix_english(&lower, completion_limit) {
-            let text = bundle.en_text(e);
-            let key_lower = bundle.en_key(e);
+            let text = bundle.en_text(&e);
+            let key_lower = bundle.en_key(&e);
             // Skip single-letter entries
             if text.len() == 1 && text.bytes().all(|b| b.is_ascii_alphabetic()) {
                 continue;

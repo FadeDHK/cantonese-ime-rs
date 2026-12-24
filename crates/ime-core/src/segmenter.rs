@@ -140,11 +140,12 @@ pub fn lookup_cantonese(
         let preedit = path.preedit();
         let is_fuzzy_ee_multi = path.canon.len() >= 2 && path.fuzzy_ee_count > 0;
         let is_single_char = path.canon.len() == 1;
-        for entry in bundle.exact_phrases(&code_buf) {
-            let Some(tbonus) = tone_match_bonus_compact(&path.tones, entry) else {
+        for pi in bundle.exact_phrase_range(&code_buf) {
+            let entry = bundle.read_phrase(pi);
+            let Some(tbonus) = tone_match_bonus_compact(&path.tones, &entry) else {
                 continue;
             };
-            let text = bundle.phrase_text(entry);
+            let text = bundle.phrase_text(&entry);
             let uboost = userdb.boost(&code_buf, text, now_epoch);
             let cbonus = context_score_bonus(bundle, userdb, prev_commit, text, now_epoch);
             let mut score = (entry.weight as u64) + uboost + tbonus + cbonus;
@@ -205,7 +206,7 @@ pub fn lookup_cantonese(
             let preedit = path.preedit();
             let is_fuzzy_ee_multi = path.fuzzy_ee_count > 0;
             for (entry_code, entry) in bundle.prefix_phrases(&code_buf, 5) {
-                let text = bundle.phrase_text(entry);
+                let text = bundle.phrase_text(&entry);
                 if !seen_exact.contains(text) && !comp_seen.contains(text) {
                     let text_owned = text.to_string();
                     comp_seen.insert(text_owned.clone());
@@ -227,15 +228,16 @@ pub fn lookup_cantonese(
 
     // 4. 2–3 char initial abbreviations (`hh`, `ss`, `yl`, `mk`, `tst`...)
     if (input_len == 2 || input_len == 3) && trimmed.bytes().all(|b| b.is_ascii_lowercase()) {
-        let abbrevs = bundle.abbrev_phrases(trimmed);
-        if !abbrevs.is_empty() {
+        let ab_range = bundle.abbrev_range(trimmed);
+        if !ab_range.is_empty() {
             let preedit = trimmed
                 .chars()
                 .map(|c| c.to_string())
                 .collect::<Vec<_>>()
                 .join(" ");
-            for entry in abbrevs {
-                let text = bundle.abbrev_text(entry);
+            for ai in ab_range {
+                let entry = bundle.read_abbrev(ai);
+                let text = bundle.abbrev_text(&entry);
                 if !seen_exact.contains(text) {
                     let text_owned = text.to_string();
                     seen_exact.insert(text_owned.clone());
@@ -257,64 +259,21 @@ pub fn lookup_cantonese(
     }
 
     // 4b. Single-letter initial fallback (`k`, `g`, `h`, `c`, `t`, `l`, `y`, ...)
-    // Uses pre-indexed O(1) buckets when available (built at bundle load time).
-    // Prefers canonical initials (so `c`/`t`/`l` are NOT hijacked by `z -> ch`/`ts`);
-    // falls back to derived initials (so `y` -> `j*` works seamlessly).
+    // Uses zero-copy pre-indexed O(1) buckets directly inside the `mmap` dictionary.
     if input_len == 1 && out.len() < 8 && trimmed.as_bytes()[0].is_ascii_lowercase() {
         let init = trimmed.as_bytes()[0];
-        let letter_idx = (init - b'a') as usize;
-        let mut fallback_canon: Vec<&str> = Vec::new();
-        let mut fallback_derived: Vec<&str> = Vec::new();
-        let mut canon_refs: Vec<&str> = Vec::new();
-        let mut derived_refs: Vec<&str> = Vec::new();
-
-        if bundle.canonical_inits_by_letter.len() == 26
-            && bundle.derived_inits_by_letter.len() == 26
-        {
-            canon_refs.extend(
-                bundle.canonical_inits_by_letter[letter_idx]
-                    .iter()
-                    .map(|s| s.as_str()),
-            );
-            derived_refs.extend(
-                bundle.derived_inits_by_letter[letter_idx]
-                    .iter()
-                    .map(|s| s.as_str()),
-            );
-        } else {
-            let mut canon_seen: HashSet<&str> = HashSet::new();
-            let mut derived_seen: HashSet<&str> = HashSet::new();
-            for (surf, targets) in &bundle.syllable_map {
-                if surf.as_bytes().first() != Some(&init) {
-                    continue;
-                }
-                for t in targets {
-                    if t.tone != 0 {
-                        continue;
-                    }
-                    let cs = t.canonical.as_str();
-                    if cs.as_bytes().first() == Some(&init) {
-                        if canon_seen.insert(cs) {
-                            fallback_canon.push(cs);
-                        }
-                    } else if derived_seen.insert(cs) {
-                        fallback_derived.push(cs);
-                    }
-                }
-            }
-            fallback_derived.retain(|cs| !canon_seen.contains(cs));
-            canon_refs = fallback_canon;
-            derived_refs = fallback_derived;
-        }
+        let canon_refs: Vec<&str> = bundle.init_canonical(init).collect();
+        let derived_refs: Vec<&str> = bundle.init_derived(init).collect();
 
         let collect_from = |syls: &[&str], out: &mut Vec<CantMatch>, seen: &mut HashSet<String>| {
             let mut cands: Vec<(&str, &str, u64)> = Vec::new();
             for &canon in syls {
-                for entry in bundle.exact_phrases(canon).iter().take(4) {
+                for pi in bundle.exact_phrase_range(canon).take(4) {
+                    let entry = bundle.read_phrase(pi);
                     if !entry.is_pure_cjk() {
                         continue;
                     }
-                    let text = bundle.phrase_text(entry);
+                    let text = bundle.phrase_text(&entry);
                     if text.chars().count() != 1 || seen.contains(text) {
                         continue;
                     }
@@ -368,11 +327,12 @@ pub fn lookup_cantonese(
             } else {
                 format!("{} {tail}", path.preedit())
             };
-            for entry in bundle.exact_phrases(&code_buf).iter().take(8) {
-                if tone_match_bonus_compact(&path.tones, entry).is_none() {
+            for pi in bundle.exact_phrase_range(&code_buf).take(8) {
+                let entry = bundle.read_phrase(pi);
+                if tone_match_bonus_compact(&path.tones, &entry).is_none() {
                     continue;
                 }
-                let text = bundle.phrase_text(entry);
+                let text = bundle.phrase_text(&entry);
                 if !seen_exact.contains(text) {
                     let text_owned = text.to_string();
                     seen_exact.insert(text_owned.clone());
@@ -453,16 +413,15 @@ fn build_beam_paths<'a>(bundle: &'a CompiledBundle, s: &'a str) -> BeamResult<'a
         let max_j = (i + MAX_SYL_LEN).min(n);
         for j in (i + 1)..=max_j {
             let slice = &s[i..j];
-            if let Some(targets) = bundle.syllable_map.get(slice) {
-                for t in targets {
-                    edges[i].push(LatticeEdge {
-                        end: j,
-                        canon: t.canonical.as_str(),
-                        tone: t.tone,
-                        surface: slice,
-                        is_fuzzy_ee: t.is_fuzzy_ee,
-                    });
-                }
+            for ti in bundle.syllable_targets(slice) {
+                let t = bundle.read_syl_target(ti);
+                edges[i].push(LatticeEdge {
+                    end: j,
+                    canon: t.canonical,
+                    tone: t.tone,
+                    surface: slice,
+                    is_fuzzy_ee: t.is_fuzzy_ee,
+                });
             }
         }
     }
@@ -502,7 +461,7 @@ fn build_beam_paths<'a>(bundle: &'a CompiledBundle, s: &'a str) -> BeamResult<'a
         if !dp[k].is_empty() {
             let any_hit = dp[k].iter().take(4).any(|p| {
                 p.write_code(&mut code_buf);
-                !bundle.exact_phrases(&code_buf).is_empty()
+                !bundle.exact_phrase_range(&code_buf).is_empty()
             });
             if any_hit {
                 longest_partial = Some((k, dp[k].clone()));
@@ -615,15 +574,18 @@ struct ViterbiState {
 }
 
 #[inline]
-fn find_best_pure_cjk<'a>(
-    bundle: &'a CompiledBundle,
+fn find_best_pure_cjk(
+    bundle: &CompiledBundle,
     code: &str,
     req_tones: &[u8],
-) -> Option<&'a CompactPhrase> {
-    bundle
-        .exact_phrases(code)
-        .iter()
-        .find(|p| p.is_pure_cjk() && tone_match_bonus_compact(req_tones, p).is_some())
+) -> Option<CompactPhrase> {
+    for pi in bundle.exact_phrase_range(code) {
+        let p = bundle.read_phrase(pi);
+        if p.is_pure_cjk() && tone_match_bonus_compact(req_tones, &p).is_some() {
+            return Some(p);
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -643,7 +605,7 @@ fn try_relax(
     let Some(best) = find_best_pure_cjk(bundle, code_span, req_tones) else {
         return;
     };
-    let tok_text = bundle.phrase_text(best);
+    let tok_text = bundle.phrase_text(&best);
     let uboost = userdb.boost(code_span, tok_text, now_epoch);
     let bg_bonus = if !base.last_tok.is_empty() {
         bigram_transition_bonus(bundle, &base.last_tok, tok_text)

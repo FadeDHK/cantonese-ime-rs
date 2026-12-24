@@ -57,13 +57,13 @@ fn type_all_pages(eng: &mut Engine, s: &str, max_pages: usize) -> Vec<String> {
 #[test]
 fn algebra_full_zero_chain_audit() {
     let eng = load_engine();
-    let mut bundle = CompiledBundle::load_from_file(
+    let bundle = CompiledBundle::load_from_file(
         &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/jyutime.dat"),
     )
     .unwrap();
     let _ = eng;
     let mut umap: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for toned in bundle.canonical_toned_syllables.drain(..) {
+    for toned in bundle.canonical_toned_syllables_iter() {
         let base = toned.trim_end_matches(|c: char| ('1'..='6').contains(&c));
         let has_tone = base.len() < toned.len();
         for (surf, _fuzzy) in derive_untoned(base, has_tone) {
@@ -497,7 +497,7 @@ fn complete_prefix_viterbi_long_cursor_commit_raw_and_emoji_quota() {
     let comp_words: Vec<&str> = bundle
         .prefix_english("comp", 10)
         .into_iter()
-        .map(|e| bundle.en_text(e))
+        .map(|e| bundle.en_text(&e))
         .collect();
     assert!(
         comp_words

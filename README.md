@@ -53,7 +53,7 @@
 
 | | |
 | :--- | :--- |
-| **零連鎖港式粵拼容錯**<br>內建 55 條無連鎖反應容錯規則（支援 `shui`、`chut`、`heung`、`leung`、`sze`、`yee`、`gok`、`lei`、`o` 等香港習慣），杜絕 `zoo`/`yet`/`shy` 連鎖污染。 | **44 萬詞條緊湊平面詞庫**<br>採用 `JYUTIME2` 平面記憶體格式（22.9 MB），涵蓋標準粵拼、香港日常口語、31 個地名縮寫及 2.5 萬常用英文詞彙。 |
+| **零連鎖港式粵拼容錯**<br>內建 55 條無連鎖反應容錯規則（支援 `shui`、`chut`、`heung`、`leung`、`sze`、`yee`、`gok`、`lei`、`o` 等香港習慣），杜絕 `zoo`/`yet`/`shy` 連鎖污染。 | **44 萬詞條零拷貝 `mmap` 詞庫**<br>採用 `JYUTIME3` 零拷貝 `mmap` 平面格式（22.7 MB），涵蓋標準粵拼、香港日常口語、31 個地名縮寫及 2.5 萬常用英文詞彙，零 heap 拷貝。 |
 | **上下文智能排序與聯想**<br>1–4 音節負對數機率 Viterbi 造句、O(1) 首字母預先索引、個人 Bigram 置頂聯想詞、近期頻率衰減及一鍵遺忘錯誤自學詞。 | **流暢粵英混打與網址連續輸入**<br>支援大小寫英文（`OK`、`API`、`iPhone`）、延遲英文自動空格、10 秒 TTL 智能標點與網址／版本號保留；短按 `Shift`（`< 350ms`）瞬切中英文。 |
 | **雙平台原生現代化介面**<br>macOS 原生 **Liquid Glass** 橫／直排候選窗（macOS 26/27+ `NSGlassEffectView`、SwiftUI `.glassEffect()`，自動向下相容 macOS 13–25）；Windows 純 Rust TSF、GDI 雙緩衝無閃屏與系統主題色自適應。 | **無鎖 Google Drive 雲端同步**<br>OAuth 2.0 (PKCE) 一鍵瀏覽器登入，透過專用隱藏空間 `appDataFolder` 執行無鎖快照同步（零阻塞打字），同步詞頻、習慣、外觀偏好及自訂詞條。 |
 
@@ -61,41 +61,42 @@
 
 ## 效能實測
 
-於 **Apple Silicon (arm64)** 實機上，對 **`JyutIME v0.2.0`**（含原生 Liquid Glass 介面與 44 萬詞庫）與 Rime 進行 13 組粵英混合、網址、版本號及計算機測試詞實測對比：
+於 **Apple Silicon (arm64)** 實機上，對 **`JyutIME v0.2.0`**（`JYUTIME3` 零拷貝 `mmap` 詞庫 + 原生 Liquid Glass 介面）與 Rime 進行 13 組粵英混合、網址、版本號及計算機測試詞實測對比：
 
 <div align="center">
 
-| **8.3×** | **27×** | **5.3×** | **29.0 MB** |
+| **10 MB** | **0.2 ms** | **28×** | **5.3×** |
 | :---: | :---: | :---: | :---: |
-| 冷啟動加速 | 平均出詞加速 | 安裝體積縮減 | 常駐記憶體（RSS） |
+| Activity Monitor 記憶體 | `mmap` 冷啟動載入 | 熱機平均出詞加速 | 安裝體積縮減 |
 
 </div>
 
-| 指標 | Rime (`librime 1.16.0` + Lua) | **JyutIME `v0.2.0` (Rust)** |
-| :--- | :---: | :---: |
-| 冷啟動載入時間 | 194.4 ms | **23.4 ms** |
-| 熱機平均整詞／整句延遲 | 5,617 µs (5.62 ms) | **207 µs (0.21 ms)** |
-| 本機常駐記憶體（真實進程） | 44.0 MB | **29.0 MB** *(節省 34%)* |
-| CLI 記憶體峰值（Max RSS） | — | **43.7 MB** *(peak 40.3 MB)* |
-| 完整安裝體積（含 23 MB 詞庫） | ~155 MB (`Squirrel` + `build/`) | **29 MB** *(`zip` 僅 11 MB)* |
+| 指標 | Rime (`librime 1.16.0` + Lua) | 舊版 `JYUTIME2` | **新版 `JYUTIME3` (`mmap`)** |
+| :--- | :---: | :---: | :---: |
+| 冷啟動載入時間 | 194.4 ms | 23.4 ms | **0.2 ms** *(warm 0.1 ms)* |
+| 熱機平均整詞／整句延遲 | 5,617 µs (5.62 ms) | 207 µs (0.21 ms) | **201 µs (0.20 ms)** |
+| **Activity Monitor 記憶體（`phys_footprint`）** | 44.0 MB | 80.8 MB | **10.0 MB** *(減少 88%)* |
+| CLI 峰值記憶體（`phys_footprint_peak`） | — | 40.3 MB | **2.84 MB** *(減少 93%)* |
+| 完整安裝體積（含 22.7 MB 詞庫） | ~155 MB (`Squirrel`) | 29 MB | **29 MB** *(`zip` 僅 12 MB)* |
 
 <details>
-<summary><b>查看逐項出詞延遲明細（13 組測試詞）</b></summary>
+<summary><b>查看逐項出詞延遲明細（13 組測試詞，熱機實測）</b></summary>
 
 | 輸入 | 延遲 | 輸出結果 |
 | :--- | :---: | :--- |
-| `=100*12%`（計算機） | **9 µs** | `12` |
-| `v0.2.0`（版本號） | **13 µs** | `v0.2.0` |
-| `hh`（兩字母縮寫） | **96 µs** | `學校` / `哈哈` / `紅磡` |
-| `k`（O(1) 單字母索引） | **116 µs** | `佢` / `嘅` / `企` |
-| `sj` / `rq`（時間／日期） | **137 / 142 µs** | 即時時間與多格式日期 |
-| `mgoi`（粵拼） | **171 µs** | `唔該` |
-| `dime`（香港口語優先） | **222 µs** | `啲咩` |
-| `mhouyisingo`（長句） | **279 µs** | `唔好意思我` |
-| `yigaa`（粵拼） | **299 µs** | `而家` |
-| `google.com`（網址） | **318 µs** | `google.com` |
-| `meeting`（英文） | **383 µs** | `meeting` |
-| `yigaahougui`（11 字母 Viterbi 長句） | **501 µs** | `而家好攰` |
+| `=100*12%`（計算機） | **8 µs** | `12` |
+| `v0.2.0`（版本號） | **9 µs** | `v0.2.0` |
+| `rq`（日期） | **49 µs** | 多格式即時日期 |
+| `k`（O(1) 單字母索引） | **65 µs** | `佢` / `嘅` / `企` |
+| `hh`（兩字母縮寫） | **82 µs** | `學校` / `哈哈` / `紅磡` |
+| `sj`（時間） | **104 µs** | 即時時間 |
+| `mgoi`（粵拼） | **180 µs** | `唔該` |
+| `dime`（香港口語優先） | **237 µs** | `啲咩` |
+| `google.com`（網址） | **261 µs** | `google.com` |
+| `yigaa`（粵拼） | **340 µs** | `而家` |
+| `mhouyisingo`（長句） | **341 µs** | `唔好意思我` |
+| `meeting`（英文） | **406 µs** | `meeting` |
+| `yigaahougui`（11 字母 Viterbi 長句） | **527 µs** | `而家好攰` |
 
 </details>
 
@@ -173,7 +174,7 @@ JyutIME 透過 **Google Drive `appDataFolder`** 執行無鎖背景快照同步�
 ```mermaid
 flowchart LR
     Core["ime-core (Pure Rust)\n粵拼容錯 · Viterbi · 粵英混打 · 智能排序"]
-    Dict["data/jyutime.dat\n(JYUTIME2 平面詞庫 22.9 MB)"]
+    Dict["data/jyutime.dat\n(JYUTIME3 mmap 詞庫 22.7 MB)"]
     Cloud["Google Drive appDataFolder\n無鎖快照同步 · 偏好與自訂詞"]
 
     Dict --> Core

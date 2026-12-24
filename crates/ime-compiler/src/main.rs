@@ -3,7 +3,7 @@
 
 use ime_core::algebra::{derive_syllable, split_tone};
 use ime_core::dict::{
-    has_cjk, CodeGroup, CompactAbbrev, CompactEnglish, CompactPhrase, CompiledBundle,
+    has_cjk, BundleBuilder, CodeGroup, CompactAbbrev, CompactEnglish, CompactPhrase,
     SyllableTarget, PHRASE_FLAG_PURE_CJK,
 };
 use ime_core::predict::is_mandarin_pred;
@@ -74,8 +74,8 @@ fn parse_pct_weight(col: &str) -> u32 {
     s.parse::<u32>().unwrap_or(0)
 }
 
-fn compile(rime_dir: &Path) -> Result<CompiledBundle, String> {
-    let mut bundle = CompiledBundle::default();
+fn compile(rime_dir: &Path) -> Result<BundleBuilder, String> {
+    let mut bundle = BundleBuilder::default();
 
     // 1. essay-cantonese.txt -> frequency map + bigram predictor fallback
     let essay_raw = read_text(&rime_dir.join("essay-cantonese.txt"))?;

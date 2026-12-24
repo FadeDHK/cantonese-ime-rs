@@ -37,8 +37,8 @@ fn main() {
         "Loaded {} in {:.1} ms ({} phrases, {} English words)",
         data_path.display(),
         t0.elapsed().as_secs_f64() * 1000.0,
-        bundle.phrases.len(),
-        bundle.english.len(),
+        bundle.phrase_count(),
+        bundle.english_count(),
     );
     let mut eng = Engine::new(Arc::new(bundle), Config::default(), UserDb::in_memory());
 

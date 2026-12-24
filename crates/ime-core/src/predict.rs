@@ -64,47 +64,43 @@ fn last_n_chars(s: &str, n: usize) -> &str {
     &s[idx..]
 }
 
-fn lookup_in<'a>(
-    map: &'a std::collections::HashMap<String, Vec<String>>,
-    trimmed: &str,
-) -> Option<&'a [String]> {
-    if let Some(v) = map.get(trimmed) {
-        return Some(v.as_slice());
+fn resolve_key<'a>(bundle: &'a CompiledBundle, trimmed: &'a str, is_hk: bool) -> Option<String> {
+    let has = |k: &str| {
+        if is_hk {
+            bundle.hk_predict_has(k)
+        } else {
+            bundle.bigram_predict_has(k)
+        }
+    };
+    if has(trimmed) {
+        return Some(trimmed.to_string());
     }
     let lower = trimmed.to_lowercase();
-    if lower != trimmed {
-        if let Some(v) = map.get(&lower) {
-            return Some(v.as_slice());
-        }
+    if lower != trimmed && has(&lower) {
+        return Some(lower);
     }
     let norm = normalize_hk_variants(trimmed);
-    if norm != trimmed {
-        if let Some(v) = map.get(&norm) {
-            return Some(v.as_slice());
-        }
+    if norm != trimmed && has(&norm) {
+        return Some(norm);
     }
     let last2 = last_n_chars(trimmed, 2);
     if last2 != trimmed && !last2.is_empty() {
-        if let Some(v) = map.get(last2) {
-            return Some(v.as_slice());
+        if has(last2) {
+            return Some(last2.to_string());
         }
         let norm2 = normalize_hk_variants(last2);
-        if norm2 != last2 {
-            if let Some(v) = map.get(&norm2) {
-                return Some(v.as_slice());
-            }
+        if norm2 != last2 && has(&norm2) {
+            return Some(norm2);
         }
     }
     let last1 = last_n_chars(trimmed, 1);
     if !last1.is_empty() {
-        if let Some(v) = map.get(last1) {
-            return Some(v.as_slice());
+        if has(last1) {
+            return Some(last1.to_string());
         }
         let norm1 = normalize_hk_variants(last1);
-        if norm1 != last1 {
-            if let Some(v) = map.get(&norm1) {
-                return Some(v.as_slice());
-            }
+        if norm1 != last1 && has(&norm1) {
+            return Some(norm1);
         }
     }
     None
@@ -119,26 +115,32 @@ pub fn predict_next(bundle: &CompiledBundle, last_text: &str, limit: usize) -> V
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    let push_list = |items: &[String], out: &mut Vec<String>, seen: &mut HashSet<String>| {
-        for w in items {
+    if let Some(key) = resolve_key(bundle, trimmed, true) {
+        for w in bundle.hk_predict_iter(&key) {
             if out.len() >= limit {
                 break;
             }
             if w.is_empty() || is_emoji_or_symbol_only(w) || is_mandarin_pred(w) {
                 continue;
             }
-            if seen.insert(w.clone()) {
-                out.push(w.clone());
+            if seen.insert(w.to_string()) {
+                out.push(w.to_string());
             }
         }
-    };
-
-    if let Some(curated) = lookup_in(&bundle.hk_predict, trimmed) {
-        push_list(curated, &mut out, &mut seen);
     }
     if out.len() < limit {
-        if let Some(bg) = lookup_in(&bundle.bigram_predict, trimmed) {
-            push_list(bg, &mut out, &mut seen);
+        if let Some(key) = resolve_key(bundle, trimmed, false) {
+            for w in bundle.bigram_predict_iter(&key) {
+                if out.len() >= limit {
+                    break;
+                }
+                if w.is_empty() || is_emoji_or_symbol_only(w) || is_mandarin_pred(w) {
+                    continue;
+                }
+                if seen.insert(w.to_string()) {
+                    out.push(w.to_string());
+                }
+            }
         }
     }
     out
@@ -198,13 +200,19 @@ pub fn bigram_transition_bonus(bundle: &CompiledBundle, prev_text: &str, next_te
         .unwrap_or(next_text.len());
     let next_first = &next_text[..first_ch_end];
 
-    if let Some(items) = lookup_in(&bundle.hk_predict, prev_text) {
-        if items.iter().any(|w| w == next_text || w == next_first) {
+    if let Some(key) = resolve_key(bundle, prev_text, true) {
+        if bundle
+            .hk_predict_iter(&key)
+            .any(|w| w == next_text || w == next_first)
+        {
             return 2.5;
         }
     }
-    if let Some(items) = lookup_in(&bundle.bigram_predict, prev_text) {
-        if items.iter().any(|w| w == next_text || w == next_first) {
+    if let Some(key) = resolve_key(bundle, prev_text, false) {
+        if bundle
+            .bigram_predict_iter(&key)
+            .any(|w| w == next_text || w == next_first)
+        {
             return 1.5;
         }
     }

@@ -1271,11 +1271,11 @@ impl Engine {
         let per_cand_cap = if idx == 0 { 2 } else { 1 };
         let remaining = 3 - *emoji_total;
         let take_n = per_cand_cap.min(remaining);
-        if let Some(emojis) = self.bundle.lookup_emoji(&emoji_lookup_key) {
-            for em in emojis.iter().take(take_n) {
-                if seen.insert(em.clone()) {
+        if let Some(emojis) = self.bundle.emoji_for(&emoji_lookup_key) {
+            for em in emojis.into_iter().take(take_n) {
+                if seen.insert(em.to_string()) {
                     out.push(InternalCand {
-                        text: em.clone(),
+                        text: em.to_string(),
                         comment: String::new(),
                         learn_code: String::new(),
                         preedit: String::new(),
@@ -1359,20 +1359,18 @@ impl Engine {
                     is_prediction: false,
                 });
             }
-            if let Some(syms) = self.bundle.symbols.get(&raw) {
-                for sym in syms {
-                    if seen.insert(sym.clone()) {
-                        out.push(InternalCand {
-                            text: sym.clone(),
-                            comment: String::new(),
-                            learn_code: String::new(),
-                            preedit: raw.clone(),
-                            consumed_len: raw.len(),
-                            is_english: false,
-                            is_emoji: is_emoji_or_symbol_only(sym),
-                            is_prediction: false,
-                        });
-                    }
+            for sym in self.bundle.symbols_iter(&raw) {
+                if seen.insert(sym.to_string()) {
+                    out.push(InternalCand {
+                        text: sym.to_string(),
+                        comment: String::new(),
+                        learn_code: String::new(),
+                        preedit: raw.clone(),
+                        consumed_len: raw.len(),
+                        is_english: false,
+                        is_emoji: is_emoji_or_symbol_only(sym),
+                        is_prediction: false,
+                    });
                 }
             }
             self.candidates = out;
@@ -1446,33 +1444,31 @@ impl Engine {
                 &mut emoji_total,
             );
         }
-        if let Some(cps) = self.bundle.custom_phrases.get(&raw_lower) {
-            for (txt, _w) in cps {
-                let is_en = !has_cjk(txt) && txt.chars().any(|c| c.is_ascii_alphabetic());
-                let out_txt = if is_en && space_armed && !txt.starts_with(' ') {
-                    format!(" {txt}")
-                } else if apply_hk && has_cjk(txt) {
-                    self.bundle.convert_hk_variants(txt)
-                } else {
-                    txt.clone()
-                };
-                self.push_with_emoji(
-                    &mut out,
-                    &mut seen,
-                    InternalCand {
-                        text: out_txt,
-                        comment: String::new(),
-                        learn_code: String::new(),
-                        preedit: raw.clone(),
-                        consumed_len: raw.len(),
-                        is_english: is_en,
-                        is_emoji: false,
-                        is_prediction: false,
-                    },
-                    &mut real_idx,
-                    &mut emoji_total,
-                );
-            }
+        for (txt, _w) in self.bundle.custom_phrases_iter(&raw_lower) {
+            let is_en = !has_cjk(txt) && txt.chars().any(|c| c.is_ascii_alphabetic());
+            let out_txt = if is_en && space_armed && !txt.starts_with(' ') {
+                format!(" {txt}")
+            } else if apply_hk && has_cjk(txt) {
+                self.bundle.convert_hk_variants(txt)
+            } else {
+                txt.to_string()
+            };
+            self.push_with_emoji(
+                &mut out,
+                &mut seen,
+                InternalCand {
+                    text: out_txt,
+                    comment: String::new(),
+                    learn_code: String::new(),
+                    preedit: raw.clone(),
+                    consumed_len: raw.len(),
+                    is_english: is_en,
+                    is_emoji: false,
+                    is_prediction: false,
+                },
+                &mut real_idx,
+                &mut emoji_total,
+            );
         }
 
         let has_upper = raw.bytes().any(|b| b.is_ascii_uppercase());
@@ -1571,31 +1567,25 @@ impl Engine {
         // 7. 2-letter HK place shortcuts (inserted after top 2 real Cantonese words!)
         let hk_place_cands: Vec<InternalCand> = self
             .bundle
-            .hk_places
-            .get(&raw_lower)
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|(txt, _)| {
-                        let disp = if apply_hk {
-                            self.bundle.convert_hk_variants(txt)
-                        } else {
-                            txt.clone()
-                        };
-                        InternalCand {
-                            text: disp,
-                            comment: String::new(),
-                            learn_code: String::new(),
-                            preedit: raw.clone(),
-                            consumed_len: raw.len(),
-                            is_english: false,
-                            is_emoji: false,
-                            is_prediction: false,
-                        }
-                    })
-                    .collect()
+            .hk_places_iter(&raw_lower)
+            .map(|(txt, _)| {
+                let disp = if apply_hk {
+                    self.bundle.convert_hk_variants(txt)
+                } else {
+                    txt.to_string()
+                };
+                InternalCand {
+                    text: disp,
+                    comment: String::new(),
+                    learn_code: String::new(),
+                    preedit: raw.clone(),
+                    consumed_len: raw.len(),
+                    is_english: false,
+                    is_emoji: false,
+                    is_prediction: false,
+                }
             })
-            .unwrap_or_default();
+            .collect();
 
         // Emit top real Cantonese + hk_places after #2
         let mut place_inserted = false;
