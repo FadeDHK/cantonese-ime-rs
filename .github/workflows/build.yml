@@ -16,6 +16,9 @@ jobs:
         run: cargo test --workspace --release
       - name: Build macOS JyutIME.app
         if: hashFiles('data/jyutime.dat') != ''
+        env:
+          JYUTIME_GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          JYUTIME_GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
         run: bash macos/build_macos.sh
       - name: Package macOS artifact
         if: hashFiles('dist/JyutIME.app/Contents/MacOS/JyutIME') != ''
@@ -33,6 +36,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build Windows TSF COM DLL
+        env:
+          JYUTIME_GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          JYUTIME_GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
         run: cargo build --release -p ime-win
       - name: Package Windows bundle
         shell: pwsh

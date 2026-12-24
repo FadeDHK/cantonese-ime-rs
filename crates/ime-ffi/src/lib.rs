@@ -262,16 +262,22 @@ pub extern "C" fn jyutime_gdrive_login(
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let cid = cstr_to_string(client_id).unwrap_or_default();
-    let csec = cstr_to_string(client_secret);
+    let raw_cid = cstr_to_string(client_id);
+    let raw_csec = cstr_to_string(client_secret);
+    let cid = ime_core::gdrive::effective_client_id(raw_cid.as_deref()).unwrap_or_default();
+    let csec = ime_core::gdrive::effective_client_secret(raw_csec.as_deref());
     let dir = std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join("Library/Application Support/JyutIME"))
         .unwrap_or_else(|| PathBuf::from("."));
     let out = match ime_core::gdrive::login_with_loopback(&dir, &cid, csec.as_deref()) {
         Ok(tok) => {
             if let Ok(mut guard) = unsafe { (*engine).inner.lock() } {
-                guard.config.gdrive_client_id = Some(cid);
-                guard.config.gdrive_client_secret = csec.filter(|s| !s.trim().is_empty());
+                if let Some(manual_id) = raw_cid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    guard.config.gdrive_client_id = Some(manual_id);
+                }
+                if let Some(manual_sec) = raw_csec.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                    guard.config.gdrive_client_secret = Some(manual_sec);
+                }
                 let _ = guard.config.save_to(&dir.join("config.json"));
             }
             serde_json::json!({

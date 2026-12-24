@@ -146,6 +146,8 @@ final class SettingsViewModel: ObservableObject {
     @Published var newWordText: String = ""
     @Published var gdriveConnected: Bool = false
     @Published var gdriveEmail: String? = nil
+    @Published var hasBuiltinClientId: Bool = false
+    @Published var showAdvancedOAuth: Bool = false
     @Published var gdriveClientId: String = ""
     @Published var gdriveClientSecret: String = ""
     @Published var isBusy: Bool = false
@@ -172,6 +174,7 @@ final class SettingsViewModel: ObservableObject {
         let st = RustEngine.shared.gdriveStatus()
         gdriveConnected = st.connected
         gdriveEmail = st.email
+        hasBuiltinClientId = st.has_builtin_client_id ?? false
     }
 
     func save() {
@@ -182,8 +185,9 @@ final class SettingsViewModel: ObservableObject {
 
     func loginGoogleDrive() {
         let cid = gdriveClientId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cid.isEmpty else {
-            statusMessage = "請先填寫 Google OAuth Client ID。"
+        if cid.isEmpty && !hasBuiltinClientId {
+            showAdvancedOAuth = true
+            statusMessage = "此版本尚未內建 Google OAuth 用戶端，請於 GitHub Actions Secrets 設定 GDRIVE_CLIENT_ID 後重新建置，或展開下方「進階設定」手動填寫。"
             return
         }
         let sec = gdriveClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -412,12 +416,14 @@ struct SettingsView: View {
                     }
                 }
 
-                TextField("Google OAuth Client ID", text: $vm.gdriveClientId)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { vm.save() }
-                SecureField("Google OAuth Client Secret（選填）", text: $vm.gdriveClientSecret)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit { vm.save() }
+                DisclosureGroup("進階設定（自訂 OAuth 用戶端）", isExpanded: $vm.showAdvancedOAuth) {
+                    TextField("Google OAuth Client ID", text: $vm.gdriveClientId)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { vm.save() }
+                    SecureField("Google OAuth Client Secret（選填）", text: $vm.gdriveClientSecret)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { vm.save() }
+                }
                 Text("僅存取應用程式專用隱藏空間（appDataFolder），不會讀取您的其他 Google Drive 檔案。")
                     .font(.caption)
                     .foregroundColor(.secondary)

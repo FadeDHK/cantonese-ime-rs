@@ -36,6 +36,37 @@ pub struct GDriveToken {
 pub struct GDriveStatus {
     pub connected: bool,
     pub email: Option<String>,
+    pub has_builtin_client_id: bool,
+}
+
+pub fn has_builtin_client_id() -> bool {
+    option_env!("JYUTIME_GDRIVE_CLIENT_ID").is_some_and(|s| !s.trim().is_empty())
+}
+
+pub fn effective_client_id(override_id: Option<&str>) -> Option<String> {
+    override_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            option_env!("JYUTIME_GDRIVE_CLIENT_ID")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+}
+
+pub fn effective_client_secret(override_sec: Option<&str>) -> Option<String> {
+    override_sec
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            option_env!("JYUTIME_GDRIVE_CLIENT_SECRET")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -142,12 +173,18 @@ pub fn logout(user_dir: &Path) {
 }
 
 pub fn status(user_dir: &Path) -> GDriveStatus {
+    let builtin = has_builtin_client_id();
     match load_token(user_dir) {
         Some(tok) if !tok.access_token.is_empty() || tok.refresh_token.is_some() => GDriveStatus {
             connected: true,
             email: tok.email,
+            has_builtin_client_id: builtin,
         },
-        _ => GDriveStatus::default(),
+        _ => GDriveStatus {
+            connected: false,
+            email: None,
+            has_builtin_client_id: builtin,
+        },
     }
 }
 
@@ -422,9 +459,9 @@ pub fn sync_all(
     // 1. Prefer Google Drive `appDataFolder` when connected
     if let Some(dir) = user_dir {
         if load_token(dir).is_some() {
-            if let Some(ref cid) = config.gdrive_client_id.clone().filter(|s| !s.trim().is_empty())
-            {
-                let tok = ensure_valid_token(dir, cid, config.gdrive_client_secret.as_deref())?;
+            if let Some(cid) = effective_client_id(config.gdrive_client_id.as_deref()) {
+                let csec = effective_client_secret(config.gdrive_client_secret.as_deref());
+                let tok = ensure_valid_token(dir, &cid, csec.as_deref())?;
                 return sync_via_gdrive(&tok.access_token, dir, config, userdb, custom_words);
             }
         }

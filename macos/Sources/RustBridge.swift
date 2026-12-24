@@ -40,6 +40,7 @@ struct SyncSummary: Codable {
 struct GDriveStatus: Codable {
     let connected: Bool
     let email: String?
+    let has_builtin_client_id: Bool?
 }
 
 struct GDriveLoginResult: Codable {
@@ -135,9 +136,9 @@ final class RustEngine {
     }
 
     func gdriveStatus() -> GDriveStatus {
-        guard let p = ptr else { return GDriveStatus(connected: false, email: nil) }
+        guard let p = ptr else { return GDriveStatus(connected: false, email: nil, has_builtin_client_id: false) }
         return consumeJSON(jyutime_gdrive_status(p), as: GDriveStatus.self)
-            ?? GDriveStatus(connected: false, email: nil)
+            ?? GDriveStatus(connected: false, email: nil, has_builtin_client_id: false)
     }
 
     func gdriveLogin(clientId: String, clientSecret: String?) -> GDriveLoginResult {
