@@ -772,6 +772,8 @@ impl eframe::App for JyutSettingsApp {
         self.vm.poll_bg();
         if self.vm.is_busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        } else if self.vm.selected == Section::Sync {
+            ctx.request_repaint_after(std::time::Duration::from_secs(2));
         }
 
         self.render_sidebar(ctx);

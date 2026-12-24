@@ -165,7 +165,7 @@ impl CustomWords {
             fs::create_dir_all(parent).map_err(|e| format!("建立自訂詞庫目錄失敗：{e}"))?;
         }
         let data = serde_json::to_string_pretty(self).map_err(|e| format!("序列化自訂詞庫失敗：{e}"))?;
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         fs::write(&tmp, data).map_err(|e| format!("寫入自訂詞庫失敗：{e}"))?;
         fs::rename(&tmp, path).map_err(|e| format!("更新自訂詞庫失敗：{e}"))
     }

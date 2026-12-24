@@ -253,6 +253,7 @@ struct ProcessorState {
     user_dir: PathBuf,
     config_mtime: Option<SystemTime>,
     custom_mtime: Option<SystemTime>,
+    userdb_mtime: Option<SystemTime>,
     deploy_mtime: Option<SystemTime>,
     last_fs_check: Instant,
     langbar_item: Option<ITfLangBarItem>,
@@ -409,6 +410,12 @@ impl ProcessorState {
                     self.custom_mtime = cw_mt;
                     let _ = eng.reload_custom_words();
                 }
+
+                let udb_mt = file_mtime(&self.user_dir.join("userdb.json"));
+                if deployed || udb_mt != self.userdb_mtime {
+                    self.userdb_mtime = udb_mt;
+                    eng.merge_userdb_from_disk();
+                }
             }
 
             if !self.last_exe.is_empty() && !eng.is_composing() {
@@ -473,6 +480,7 @@ impl JyutTextService {
                 user_dir: get_appdata_dir(),
                 config_mtime: None,
                 custom_mtime: None,
+                userdb_mtime: None,
                 deploy_mtime: None,
                 last_fs_check: Instant::now(),
                 langbar_item: None,
@@ -711,6 +719,7 @@ impl ITfTextInputProcessor_Impl for JyutTextService_Impl {
             st.engine = engine;
             st.config_mtime = file_mtime(&st.user_dir.join("config.json"));
             st.custom_mtime = file_mtime(&st.user_dir.join("custom_words.json"));
+            st.userdb_mtime = file_mtime(&st.user_dir.join("userdb.json"));
             st.deploy_mtime = file_mtime(&st.user_dir.join("deploy.stamp"));
             st.last_fs_check = Instant::now();
             st.langbar_shared = Some(shared);

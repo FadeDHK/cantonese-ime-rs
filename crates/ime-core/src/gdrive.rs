@@ -18,6 +18,8 @@ use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TOKEN_FILE: &str = "gdrive_token.json";
+const LAST_SYNC_FILE: &str = "last_sync.txt";
+const SYNC_STATUS_FILE: &str = "sync_status.txt";
 const REMOTE_USERDB: &str = "jyutime_userdb.json";
 const REMOTE_CUSTOM: &str = "jyutime_custom_words.json";
 const REMOTE_PREFS: &str = "jyutime_prefs.json";
@@ -167,7 +169,7 @@ pub fn load_token(user_dir: &Path) -> Option<GDriveToken> {
 pub fn save_token(user_dir: &Path, token: &GDriveToken) -> Result<(), String> {
     fs::create_dir_all(user_dir).map_err(|e| format!("建立憑證目錄失敗：{e}"))?;
     let p = user_dir.join(TOKEN_FILE);
-    let tmp = p.with_extension("json.tmp");
+    let tmp = p.with_extension(format!("json.{}.tmp", std::process::id()));
     let data = serde_json::to_string_pretty(token).map_err(|e| format!("序列化憑證失敗：{e}"))?;
     fs::write(&tmp, data).map_err(|e| format!("寫入憑證失敗：{e}"))?;
     #[cfg(unix)]
@@ -176,6 +178,37 @@ pub fn save_token(user_dir: &Path, token: &GDriveToken) -> Result<(), String> {
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     fs::rename(&tmp, p).map_err(|e| format!("儲存憑證失敗：{e}"))
+}
+
+pub fn read_last_sync(user_dir: &Path) -> Option<i64> {
+    fs::read_to_string(user_dir.join(LAST_SYNC_FILE))
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+}
+
+pub fn write_last_sync(user_dir: &Path, epoch: i64) {
+    let _ = fs::create_dir_all(user_dir);
+    let p = user_dir.join(LAST_SYNC_FILE);
+    let tmp = p.with_extension(format!("txt.{}.tmp", std::process::id()));
+    if fs::write(&tmp, epoch.to_string()).is_ok() {
+        let _ = fs::rename(&tmp, p);
+    }
+}
+
+pub fn read_sync_status(user_dir: &Path) -> Option<String> {
+    fs::read_to_string(user_dir.join(SYNC_STATUS_FILE))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn write_sync_status(user_dir: &Path, msg: &str) {
+    let _ = fs::create_dir_all(user_dir);
+    let p = user_dir.join(SYNC_STATUS_FILE);
+    let tmp = p.with_extension(format!("txt.{}.tmp", std::process::id()));
+    if fs::write(&tmp, msg).is_ok() {
+        let _ = fs::rename(&tmp, p);
+    }
 }
 
 pub fn logout(user_dir: &Path) {
@@ -653,7 +686,7 @@ fn sync_via_folder_snapshot(
     }
     let prefs_json = serde_json::to_string_pretty(&local_cfg.to_synced_prefs())
         .map_err(|e| format!("序列化偏好設定失敗：{e}"))?;
-    let tmp = prefs_path.with_extension("json.tmp");
+    let tmp = prefs_path.with_extension(format!("json.{}.tmp", std::process::id()));
     fs::write(&tmp, prefs_json).map_err(|e| format!("寫入偏好設定失敗：{e}"))?;
     fs::rename(&tmp, &prefs_path).map_err(|e| format!("更新偏好設定失敗：{e}"))?;
 
@@ -675,4 +708,84 @@ fn sync_via_folder_snapshot(
         merged_custom_words: custom_words,
         synced_prefs,
     })
+}
+
+/// Perform a full lock-free sync for `user_dir` by reading fresh snapshots from disk,
+/// running network/folder I/O, then re-reading & merging latest local changes before saving.
+pub fn sync_user_dir_snapshot(user_dir: &Path) -> Result<SyncIoOutcome, String> {
+    fs::create_dir_all(user_dir).map_err(|e| format!("建立使用者目錄失敗：{e}"))?;
+    let cfg = Config::load_or_default(&user_dir.join("config.json"));
+    let udb = UserDb::load_or_create(user_dir.join("userdb.json"));
+    let cw = CustomWords::load_or_create(user_dir.join("custom_words.json"));
+
+    let outcome = sync_snapshot_io(Some(user_dir), &cfg, &udb, &cw)?;
+
+    let mut latest_udb = UserDb::load_or_create(user_dir.join("userdb.json"));
+    latest_udb.merge_from(&outcome.merged_userdb);
+    let _ = latest_udb.flush();
+
+    let mut latest_cw = CustomWords::load_or_create(user_dir.join("custom_words.json"));
+    latest_cw.merge_from(&outcome.merged_custom_words);
+    let _ = latest_cw.save_to_self();
+
+    if let Some(ref prefs) = outcome.synced_prefs {
+        let mut latest_cfg = Config::load_or_default(&user_dir.join("config.json"));
+        if latest_cfg.apply_synced_prefs(prefs) {
+            let _ = latest_cfg.save_to(&user_dir.join("config.json"));
+        }
+    }
+
+    write_last_sync(user_dir, now_epoch());
+    write_sync_status(user_dir, &outcome.summary.message);
+    Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_user_dir_snapshot_writes_status_and_merges_folder() {
+        let base = std::env::temp_dir().join(format!(
+            "jyutime_gdrive_test_{}_{}",
+            std::process::id(),
+            now_epoch()
+        ));
+        let user_dir = base.join("user");
+        let sync_dir = base.join("sync");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(&sync_dir).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.sync_dir = Some(sync_dir.clone());
+        cfg.device_id = "win-test".to_string();
+        cfg.save_to(&user_dir.join("config.json")).unwrap();
+
+        let mut local_udb = UserDb::load_or_create(user_dir.join("userdb.json"));
+        local_udb.record("m goi", "唔該", 100);
+        local_udb.flush().unwrap();
+
+        let mut remote_udb = UserDb::in_memory();
+        remote_udb.record("ji gaa", "而家", 200);
+        remote_udb.save_to(&sync_dir.join("mac-test.userdb.json")).unwrap();
+
+        let mut remote_cw = CustomWords::in_memory();
+        remote_cw.upsert("testcode", "測試詞", 500_000, 300);
+        remote_cw.save_to(&sync_dir.join("custom_words.json")).unwrap();
+
+        let outcome = sync_user_dir_snapshot(&user_dir).expect("sync should succeed");
+        assert!(outcome.summary.ok);
+        assert!(read_last_sync(&user_dir).is_some());
+        assert_eq!(read_sync_status(&user_dir).as_deref(), Some(outcome.summary.message.as_str()));
+
+        let merged_udb = UserDb::load_or_create(user_dir.join("userdb.json"));
+        assert_eq!(merged_udb.entries["m goi\t唔該"].count, 1);
+        assert_eq!(merged_udb.entries["ji gaa\t而家"].count, 1);
+
+        let merged_cw = CustomWords::load_or_create(user_dir.join("custom_words.json"));
+        assert!(merged_cw.entries.iter().any(|e| e.code == "testcode" && e.text == "測試詞"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

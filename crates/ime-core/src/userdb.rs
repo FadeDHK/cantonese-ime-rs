@@ -346,7 +346,7 @@ impl UserDb {
             fs::create_dir_all(parent).map_err(|e| format!("userdb mkdir error: {e}"))?;
         }
         let data = serde_json::to_string(self).map_err(|e| format!("userdb json: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         fs::write(&tmp, data).map_err(|e| format!("userdb write: {e}"))?;
         fs::rename(&tmp, path).map_err(|e| format!("userdb rename: {e}"))?;
         Ok(())
@@ -367,6 +367,23 @@ impl UserDb {
             self.rebuild_index();
             self.dirty = true;
             self.pending_writes = self.pending_writes.saturating_add(1);
+        }
+    }
+
+    /// Merge updates already persisted on disk by another process (e.g. background cloud sync)
+    /// without marking `self.dirty`, avoiding cross-process write loops.
+    pub fn merge_from_disk_snapshot(&mut self, other: &UserDb) {
+        let mut changed = false;
+        for (k, oe) in &other.entries {
+            let e = self.entries.entry(k.clone()).or_default();
+            if oe.count > e.count || oe.last_used > e.last_used {
+                e.count = e.count.max(oe.count);
+                e.last_used = e.last_used.max(oe.last_used);
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_index();
         }
     }
 
@@ -447,5 +464,26 @@ mod tests {
         assert_eq!(db.boost("sik", "食", 10_100), 0);
         db.clear_all();
         assert_eq!(db.stats(), (0, 0));
+    }
+
+    #[test]
+    fn merge_from_disk_snapshot_does_not_mark_dirty() {
+        let mut local = UserDb::in_memory();
+        local.record("m goi", "唔該", 100);
+        local.dirty = false;
+        local.pending_writes = 0;
+
+        let mut disk = UserDb::in_memory();
+        disk.record("m goi", "唔該", 200);
+        disk.record("m goi", "唔該", 250);
+        disk.record("m goi", "唔該", 300);
+        disk.record("ji gaa", "而家", 400);
+
+        local.merge_from_disk_snapshot(&disk);
+        assert!(!local.dirty);
+        assert_eq!(local.pending_writes, 0);
+        assert_eq!(local.entries["m goi\t唔該"].count, 3);
+        assert_eq!(local.entries["m goi\t唔該"].last_used, 300);
+        assert_eq!(local.entries["ji gaa\t而家"].count, 1);
     }
 }

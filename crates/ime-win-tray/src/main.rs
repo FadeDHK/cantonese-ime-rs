@@ -13,7 +13,8 @@ mod win_tray {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -40,9 +41,81 @@ mod win_tray {
     const CMD_DEPLOY: usize = 1002;
     const CMD_OPEN_DIR: usize = 1003;
     const CMD_EXIT: usize = 1004;
+    const CMD_SYNC_NOW: usize = 1005;
 
     static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
     static LAST_OPEN_MS: AtomicU64 = AtomicU64::new(0);
+    static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static SYNC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+    struct SyncGuard;
+    impl Drop for SyncGuard {
+        fn drop(&mut self) {
+            SYNC_IN_PROGRESS.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn run_sync_once(is_auto: bool) {
+        if SYNC_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let _guard = SyncGuard;
+        let dir = user_dir();
+        if let Err(e) = ime_core::gdrive::sync_user_dir_snapshot(&dir) {
+            let prefix = if is_auto { "自動同步失敗" } else { "同步失敗" };
+            ime_core::gdrive::write_sync_status(&dir, &format!("{prefix}：{e}"));
+        }
+    }
+
+    fn sleep_interruptible(secs: u64) -> bool {
+        for _ in 0..secs {
+            if SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        !SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
+    }
+
+    fn spawn_auto_sync_loop() {
+        let _ = std::thread::Builder::new()
+            .name("jyutime-auto-sync".to_string())
+            .spawn(|| {
+                if !sleep_interruptible(10) {
+                    return;
+                }
+                let mut last_attempt_epoch: i64 = 0;
+                loop {
+                    let dir = user_dir();
+                    let cfg = ime_core::Config::load_or_default(&dir.join("config.json"));
+                    let has_cloud = ime_core::gdrive::status(&dir).connected;
+                    let has_folder = cfg
+                        .sync_dir
+                        .as_ref()
+                        .is_some_and(|p| !p.as_os_str().is_empty());
+                    if cfg.auto_sync_enabled && (has_cloud || has_folder) {
+                        let interval = cfg.auto_sync_interval_secs.max(60) as i64;
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let last_sync = ime_core::gdrive::read_last_sync(&dir).unwrap_or(0);
+                        if now.saturating_sub(last_sync) >= interval
+                            && now.saturating_sub(last_attempt_epoch) >= interval
+                        {
+                            last_attempt_epoch = now;
+                            run_sync_once(true);
+                        }
+                    }
+                    if !sleep_interruptible(10) {
+                        break;
+                    }
+                }
+            });
+    }
 
     fn module_dir() -> PathBuf {
         let mut buf = [0u16; 512];
@@ -162,6 +235,7 @@ mod win_tray {
                 let _ = AppendMenuW(hmenu, MF_STRING, id, PCWSTR(w.as_ptr()));
             };
             add(CMD_SETTINGS, "開啟 JyutIME 設定…");
+            add(CMD_SYNC_NOW, "立即雲端同步");
             add(CMD_DEPLOY, "重新部署 JyutIME (熱重載詞庫與設定)");
             add(CMD_OPEN_DIR, "開啟設定資料夾");
             let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -183,9 +257,13 @@ mod win_tray {
 
             match cmd.0 as usize {
                 CMD_SETTINGS => open_settings(),
+                CMD_SYNC_NOW => {
+                    std::thread::spawn(|| run_sync_once(false));
+                }
                 CMD_DEPLOY => redeploy_now(),
                 CMD_OPEN_DIR => open_user_dir(),
                 CMD_EXIT => {
+                    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
                     remove_tray_icon(hwnd);
                     PostQuitMessage(0);
                 }
@@ -218,6 +296,7 @@ mod win_tray {
         }
 
         if msg == WM_DESTROY {
+            SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
             remove_tray_icon(hwnd);
             PostQuitMessage(0);
             return LRESULT(0);
@@ -268,6 +347,7 @@ mod win_tray {
                 return;
             }
             add_tray_icon(hwnd, hinst);
+            spawn_auto_sync_loop();
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {

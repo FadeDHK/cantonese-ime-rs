@@ -284,6 +284,18 @@ impl Engine {
         })
     }
 
+    /// Merge updates written to `userdb.json` by another process (e.g. background cloud sync)
+    /// without losing uncommitted local counts or triggering a redundant flush loop.
+    pub fn merge_userdb_from_disk(&mut self) {
+        if let Some(dir) = &self.user_dir {
+            let path = dir.join("userdb.json");
+            if path.is_file() {
+                let disk = UserDb::load_or_create(path);
+                self.userdb.merge_from_disk_snapshot(&disk);
+            }
+        }
+    }
+
     /// Hot-swap the compiled dictionary bundle (`jyutime.dat`) live while keeping `userdb`.
     pub fn reload_dictionary(&mut self, bundle: Arc<CompiledBundle>) {
         self.bundle = bundle;

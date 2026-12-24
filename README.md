@@ -55,7 +55,7 @@
 | :--- | :--- |
 | **零連鎖港式粵拼容錯**<br>內建 55 條無連鎖反應容錯規則（支援 `shui`、`chut`、`heung`、`leung`、`sze`、`yee`、`gok`、`lei`、`o` 等香港習慣），杜絕 `zoo`/`yet`/`shy` 連鎖污染。 | **44 萬詞條零拷貝 `mmap` 詞庫**<br>採用 `JYUTIME3` 零拷貝 `mmap` 平面格式（22.7 MB），涵蓋標準粵拼、香港日常口語、31 個地名縮寫及 2.5 萬常用英文詞彙，零 heap 拷貝。 |
 | **上下文智能排序與聯想**<br>香港常用單字優先排序（交叉比對 HKCanCor / Cifu 並修正常用口語如 `咁`、`你`、`有`、`嘅`、`佢`）、統一雙字／多字複合詞排序與錯誤切分防護、多層音節邊界分段單獨揀字（`分段選字`）、個人 Bigram 置頂聯想與近期頻率衰減，並支援一鍵遺忘錯誤自學詞。 | **流暢粵英混打與網址連續輸入**<br>支援大小寫英文（`OK`、`API`、`iPhone`）、延遲英文自動空格、10 秒 TTL 智能標點與網址／版本號保留；短按 `Shift`（`< 350ms`）瞬切中英文。 |
-| **雙平台原生現代化介面**<br>macOS 原生 **Liquid Glass** 橫／直排候選窗（macOS 26/27+ `NSGlassEffectView`、SwiftUI `.glassEffect()`，自動向下相容 macOS 13–25）；Windows 純 Rust TSF、**Windows 11 Fluent 2（Direct2D + DirectWrite + DWM）** 圓角候選視窗、原生 **Windows 11 設定程式**（`jyutime-settings.exe`）、系統匣常駐圖示（`jyutime-tray.exe`）、工作列 `中`/`英` 狀態指示、Weasel 風格免登出即時重新部署（`deploy_windows.ps1`）及聯想詞 **Double-Enter** 防誤送機制。 | **無鎖 Google Drive 雲端同步**<br>OAuth 2.0 (PKCE) 一鍵瀏覽器登入，透過專用隱藏空間 `appDataFolder` 執行無鎖快照同步（零阻塞打字），同步詞頻、習慣、外觀偏好及自訂詞條。 |
+| **雙平台原生現代化介面**<br>macOS 原生 **Liquid Glass** 橫／直排候選窗（macOS 26/27+ `NSGlassEffectView`、SwiftUI `.glassEffect()`，自動向下相容 macOS 13–25）；Windows 純 Rust TSF、**Windows 11 Fluent 2（Direct2D + DirectWrite + DWM）** 圓角候選視窗、原生 **Windows 11 設定程式**（`jyutime-settings.exe`）、系統匣常駐圖示（`jyutime-tray.exe`）、工作列 `中`/`英` 狀態指示、Weasel 風格免登出即時重新部署（`deploy_windows.ps1`）及聯想詞 **Double-Enter** 防誤送機制。 | **無鎖 Google Drive 雲端同步**<br>OAuth 2.0 (PKCE) 一鍵瀏覽器登入，透過專用隱藏空間 `appDataFolder` 執行無鎖快照同步（零阻塞打字），同步詞頻、習慣、外觀偏好及自訂詞條。Windows 系統匣（`jyutime-tray.exe`）支援背景定時自動同步與右鍵「立即雲端同步」。 |
 
 ---
 
@@ -107,7 +107,7 @@
 
 ## 快速安裝
 
-前往 **[Releases 頁面](https://github.com/FadeDHK/cantonese-ime-rs/releases/latest)** 下載最新版本（目前為 **`v0.4.0`**）：
+前往 **[Releases 頁面](https://github.com/FadeDHK/cantonese-ime-rs/releases/latest)** 下載最新版本（目前為 **`v0.4.1`**）：
 
 <table>
 <tr>
@@ -124,8 +124,8 @@
 <td width="50%" valign="top">
 
 ### Windows 10 / 11（x64）
-1. **推薦（一鍵安裝）**：下載並執行 `JyutIME-Setup-0.4.0.exe`，安裝程式會自動註冊 TSF 輸入法、設定系統匣開機啟動並重新載入輸入法服務（免登出即可使用）。
-2. **便攜版 / 手動安裝**：亦可下載 `JyutIME-Windows-0.4.0.zip`，解壓後以**系統管理員身分**在 PowerShell 執行 `.\install_windows.ps1`（更新熱部署用 `.\deploy_windows.ps1`，移除用 `.\uninstall_windows.ps1`）。
+1. **推薦（一鍵安裝）**：下載並執行 `JyutIME-Setup-0.4.1.exe`，安裝程式會自動註冊 TSF 輸入法、設定系統匣開機啟動並重新載入輸入法服務（免登出即可使用）。
+2. **便攜版 / 手動安裝**：亦可下載 `JyutIME-Windows-0.4.1.zip`，解壓後以**系統管理員身分**在 PowerShell 執行 `.\install_windows.ps1`（更新熱部署用 `.\deploy_windows.ps1`，移除用 `.\uninstall_windows.ps1`）。
 3. 點擊工作列系統匣 **`JY`** 圖示即可開啟 Windows 11 原生設定視窗。
 
 </td>
@@ -209,7 +209,7 @@ Windows 原生建置與打包安裝檔（PowerShell）：
 ```powershell
 .\windows\build_windows.ps1
 # 使用 Inno Setup 6 打包一鍵安裝程式（需先安裝 Inno Setup 6）
-ISCC.exe /DMyAppVersion=0.4.0 .\windows\jyutime_setup.iss
+ISCC.exe /DMyAppVersion=0.4.1 .\windows\jyutime_setup.iss
 ```
 
 </details>

@@ -5,9 +5,10 @@ use ime_core::gdrive::{self, GDriveStatus, SyncIoOutcome};
 use ime_core::{AppOption, Config, CustomWordEntry, CustomWords, UserDb};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -72,6 +73,10 @@ pub struct SettingsModel {
     pub new_app_id: String,
     pub running_apps_cache: Vec<String>,
     pub show_running_picker: bool,
+    last_disk_poll: Instant,
+    last_sync_file_mtime: Option<SystemTime>,
+    last_status_file_mtime: Option<SystemTime>,
+    last_config_mtime: Option<SystemTime>,
     rx: Option<Receiver<BgEvent>>,
 }
 
@@ -83,7 +88,11 @@ impl SettingsModel {
         let custom_words = CustomWords::load_or_create(user_dir.join("custom_words.json"));
         let userdb = UserDb::load_or_create(user_dir.join("userdb.json"));
         let gdrive_status = gdrive::status(&user_dir);
-        let last_sync_epoch = load_last_sync(&user_dir);
+        let last_sync_epoch = gdrive::read_last_sync(&user_dir);
+        let status_message = gdrive::read_sync_status(&user_dir).unwrap_or_default();
+        let last_sync_file_mtime = file_mtime(&user_dir.join("last_sync.txt"));
+        let last_status_file_mtime = file_mtime(&user_dir.join("sync_status.txt"));
+        let last_config_mtime = file_mtime(&user_dir.join("config.json"));
         let gdrive_client_id = config.gdrive_client_id.clone().unwrap_or_default();
         let gdrive_client_secret = config.gdrive_client_secret.clone().unwrap_or_default();
         Self {
@@ -94,7 +103,7 @@ impl SettingsModel {
             userdb,
             gdrive_status,
             last_sync_epoch,
-            status_message: String::new(),
+            status_message,
             word_status_message: String::new(),
             show_clear_confirm: false,
             show_advanced_oauth: false,
@@ -109,52 +118,88 @@ impl SettingsModel {
             new_app_id: String::new(),
             running_apps_cache: Vec::new(),
             show_running_picker: false,
+            last_disk_poll: Instant::now(),
+            last_sync_file_mtime,
+            last_status_file_mtime,
+            last_config_mtime,
             rx: None,
         }
     }
 
     pub fn poll_bg(&mut self) {
-        let Some(ref rx) = self.rx else {
-            return;
-        };
-        let Ok(evt) = rx.try_recv() else {
-            return;
-        };
-        self.rx = None;
-        self.is_busy = false;
-        match evt {
-            BgEvent::LoginDone(res) => match res {
-                Ok(st) => {
-                    self.gdrive_status = st;
-                    self.status_message = "已成功登入 Google Drive，正在準備同步…".to_string();
-                    self.sync_now();
-                }
-                Err(e) => {
-                    self.status_message = format!("登入失敗：{e}");
-                }
-            },
-            BgEvent::SyncDone(res) => match res {
-                Ok(outcome) => {
-                    self.userdb.merge_from(&outcome.merged_userdb);
-                    let _ = self.userdb.flush();
-                    self.custom_words.merge_from(&outcome.merged_custom_words);
-                    let _ = self.custom_words.save_to_self();
-                    if let Some(ref prefs) = outcome.synced_prefs {
-                        if self.config.apply_synced_prefs(prefs) {
-                            let _ = self.config.save_to(&self.user_dir.join("config.json"));
+        if let Some(ref rx) = self.rx {
+            if let Ok(evt) = rx.try_recv() {
+                self.rx = None;
+                self.is_busy = false;
+                match evt {
+                    BgEvent::LoginDone(res) => match res {
+                        Ok(st) => {
+                            self.gdrive_status = st;
+                            self.status_message = "已成功登入 Google Drive，正在準備同步…".to_string();
+                            self.sync_now();
                         }
-                    }
-                    let now = now_epoch();
-                    self.last_sync_epoch = Some(now);
-                    save_last_sync(&self.user_dir, now);
-                    self.gdrive_status = gdrive::status(&self.user_dir);
-                    let s = &outcome.summary;
-                    self.status_message = s.message.clone();
+                        Err(e) => {
+                            self.status_message = format!("登入失敗：{e}");
+                        }
+                    },
+                    BgEvent::SyncDone(res) => match res {
+                        Ok(outcome) => {
+                            self.userdb = UserDb::load_or_create(self.user_dir.join("userdb.json"));
+                            self.custom_words =
+                                CustomWords::load_or_create(self.user_dir.join("custom_words.json"));
+                            self.config = Config::load_or_default(&self.user_dir.join("config.json"));
+                            self.gdrive_client_id =
+                                self.config.gdrive_client_id.clone().unwrap_or_default();
+                            self.gdrive_client_secret =
+                                self.config.gdrive_client_secret.clone().unwrap_or_default();
+                            self.last_config_mtime = file_mtime(&self.user_dir.join("config.json"));
+                            self.last_sync_epoch = gdrive::read_last_sync(&self.user_dir);
+                            self.last_sync_file_mtime =
+                                file_mtime(&self.user_dir.join("last_sync.txt"));
+                            self.last_status_file_mtime =
+                                file_mtime(&self.user_dir.join("sync_status.txt"));
+                            self.gdrive_status = gdrive::status(&self.user_dir);
+                            self.status_message = outcome.summary.message;
+                        }
+                        Err(e) => {
+                            self.status_message = format!("同步失敗：{e}");
+                        }
+                    },
                 }
-                Err(e) => {
-                    self.status_message = format!("同步失敗：{e}");
-                }
-            },
+            }
+        }
+        self.poll_external_sync();
+    }
+
+    fn poll_external_sync(&mut self) {
+        if self.is_busy || self.last_disk_poll.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_disk_poll = Instant::now();
+
+        let sync_mt = file_mtime(&self.user_dir.join("last_sync.txt"));
+        if sync_mt != self.last_sync_file_mtime {
+            self.last_sync_file_mtime = sync_mt;
+            self.last_sync_epoch = gdrive::read_last_sync(&self.user_dir);
+            self.userdb = UserDb::load_or_create(self.user_dir.join("userdb.json"));
+            self.custom_words = CustomWords::load_or_create(self.user_dir.join("custom_words.json"));
+            self.gdrive_status = gdrive::status(&self.user_dir);
+            let cfg_mt = file_mtime(&self.user_dir.join("config.json"));
+            if cfg_mt != self.last_config_mtime {
+                self.last_config_mtime = cfg_mt;
+                self.config = Config::load_or_default(&self.user_dir.join("config.json"));
+                self.gdrive_client_id = self.config.gdrive_client_id.clone().unwrap_or_default();
+                self.gdrive_client_secret =
+                    self.config.gdrive_client_secret.clone().unwrap_or_default();
+            }
+        }
+
+        let status_mt = file_mtime(&self.user_dir.join("sync_status.txt"));
+        if status_mt != self.last_status_file_mtime {
+            self.last_status_file_mtime = status_mt;
+            if let Some(msg) = gdrive::read_sync_status(&self.user_dir) {
+                self.status_message = msg;
+            }
         }
     }
 
@@ -164,8 +209,11 @@ impl SettingsModel {
         self.config.gdrive_client_id = if cid.is_empty() { None } else { Some(cid.to_string()) };
         self.config.gdrive_client_secret = if csec.is_empty() { None } else { Some(csec.to_string()) };
         self.config.updated_at = now_epoch();
-        if let Err(e) = self.config.save_to(&self.user_dir.join("config.json")) {
+        let path = self.user_dir.join("config.json");
+        if let Err(e) = self.config.save_to(&path) {
             self.status_message = e;
+        } else {
+            self.last_config_mtime = file_mtime(&path);
         }
     }
 
@@ -210,15 +258,12 @@ impl SettingsModel {
         }
         self.save_config();
         let dir = self.user_dir.clone();
-        let cfg = self.config.clone();
-        let udb = self.userdb.clone();
-        let cw = self.custom_words.clone();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.is_busy = true;
         self.status_message = "正在背景同步…".to_string();
         thread::spawn(move || {
-            let res = gdrive::sync_snapshot_io(Some(&dir), &cfg, &udb, &cw);
+            let res = gdrive::sync_user_dir_snapshot(&dir);
             let _ = tx.send(BgEvent::SyncDone(res));
         });
     }
@@ -444,14 +489,8 @@ pub fn get_user_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn load_last_sync(user_dir: &PathBuf) -> Option<i64> {
-    fs::read_to_string(user_dir.join("last_sync.txt"))
-        .ok()
-        .and_then(|s| s.trim().parse::<i64>().ok())
-}
-
-fn save_last_sync(user_dir: &PathBuf, epoch: i64) {
-    let _ = fs::write(user_dir.join("last_sync.txt"), epoch.to_string());
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
 fn now_epoch() -> i64 {
