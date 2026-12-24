@@ -6,14 +6,24 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test-and-macos:
-    runs-on: macos-latest
+  rust-tests:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Run Rust workspace tests
         run: cargo test --workspace --release
+
+  macos-build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - name: Build macOS JyutIME.app
         if: hashFiles('data/jyutime.dat') != ''
         env:
