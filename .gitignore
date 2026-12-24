@@ -1,0 +1,14 @@
+# Rust build artifacts
+target/
+
+# Built app / installer outputs
+dist/
+
+# macOS metadata & temp files
+.DS_Store
+*.tmp
+
+# Local user data & personal configs (sync via iCloud/OneDrive instead)
+userdb.json
+*.userdb.json
+config.json
