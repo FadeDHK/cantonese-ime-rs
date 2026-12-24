@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct AppOptionConfig: Codable, Equatable {
     var ascii_mode: Bool
@@ -12,6 +13,8 @@ struct JyutConfig: Codable, Equatable {
     var hk_variants_enabled: Bool = true
     var shift_switch: Bool = true
     var auto_space_ttl_secs: Int = 10
+    var candidate_layout: String = "horizontal"
+    var font_size: Int = 16
     var sync_dir: String? = nil
     var device_id: String = "mac-main"
     var auto_sync_enabled: Bool = true
@@ -20,6 +23,29 @@ struct JyutConfig: Codable, Equatable {
     var gdrive_client_secret: String? = nil
     var updated_at: Int64 = 0
     var app_options: [String: AppOptionConfig] = JyutConfig.defaultAppOptions
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        page_size = try c.decodeIfPresent(Int.self, forKey: .page_size) ?? 8
+        emoji_enabled = try c.decodeIfPresent(Bool.self, forKey: .emoji_enabled) ?? true
+        prediction_enabled = try c.decodeIfPresent(Bool.self, forKey: .prediction_enabled) ?? true
+        hk_variants_enabled = try c.decodeIfPresent(Bool.self, forKey: .hk_variants_enabled) ?? true
+        shift_switch = try c.decodeIfPresent(Bool.self, forKey: .shift_switch) ?? true
+        auto_space_ttl_secs = try c.decodeIfPresent(Int.self, forKey: .auto_space_ttl_secs) ?? 10
+        let rawLayout = try c.decodeIfPresent(String.self, forKey: .candidate_layout) ?? "horizontal"
+        candidate_layout = (rawLayout == "vertical") ? "vertical" : "horizontal"
+        font_size = max(13, min(24, try c.decodeIfPresent(Int.self, forKey: .font_size) ?? 16))
+        sync_dir = try c.decodeIfPresent(String.self, forKey: .sync_dir)
+        device_id = try c.decodeIfPresent(String.self, forKey: .device_id) ?? "mac-main"
+        auto_sync_enabled = try c.decodeIfPresent(Bool.self, forKey: .auto_sync_enabled) ?? true
+        auto_sync_interval_secs = try c.decodeIfPresent(Int.self, forKey: .auto_sync_interval_secs) ?? 300
+        gdrive_client_id = try c.decodeIfPresent(String.self, forKey: .gdrive_client_id)
+        gdrive_client_secret = try c.decodeIfPresent(String.self, forKey: .gdrive_client_secret)
+        updated_at = try c.decodeIfPresent(Int64.self, forKey: .updated_at) ?? 0
+        app_options = try c.decodeIfPresent([String: AppOptionConfig].self, forKey: .app_options) ?? JyutConfig.defaultAppOptions
+    }
 
     static let defaultAppOptions: [String: AppOptionConfig] = [
         "com.apple.Terminal": AppOptionConfig(ascii_mode: true),
@@ -74,6 +100,7 @@ struct JyutConfig: Codable, Equatable {
 
     mutating func save() {
         updated_at = Int64(Date().timeIntervalSince1970)
+        font_size = max(13, min(24, font_size))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(self) else { return }
@@ -137,13 +164,42 @@ struct CustomWordsFile: Codable {
     }
 }
 
+enum SettingsSection: String, CaseIterable, Identifiable {
+    case general = "一般與外觀"
+    case sync = "雲端同步"
+    case customWords = "自訂詞條"
+    case apps = "預設英文程式"
+
+    var id: String { rawValue }
+
+    var symbol: String {
+        switch self {
+        case .general: return "slider.horizontal.3"
+        case .sync: return "icloud"
+        case .customWords: return "text.badge.plus"
+        case .apps: return "app.dashed"
+        }
+    }
+}
+
+struct ResolvedAppMeta {
+    let displayName: String
+    let icon: NSImage?
+    let isWindowsExe: Bool
+}
+
 final class SettingsViewModel: ObservableObject {
+    @Published var selectedSection: SettingsSection = .general
     @Published var config: JyutConfig
     @Published var customWords: CustomWordsFile
     @Published var statusMessage: String = ""
+    @Published var wordStatusMessage: String = ""
     @Published var newAppId: String = ""
+    @Published var appSearch: String = ""
+    @Published var wordSearch: String = ""
     @Published var newWordCode: String = ""
     @Published var newWordText: String = ""
+    @Published var editingOriginal: CustomWordItem? = nil
     @Published var gdriveConnected: Bool = false
     @Published var gdriveEmail: String? = nil
     @Published var hasBuiltinClientId: Bool = false
@@ -151,6 +207,24 @@ final class SettingsViewModel: ObservableObject {
     @Published var gdriveClientId: String = ""
     @Published var gdriveClientSecret: String = ""
     @Published var isBusy: Bool = false
+    @Published var lastSyncText: String = "尚未同步"
+    @Published var stats: UserDbStats = UserDbStats(phrases: 0, bigrams: 0, custom_words: 0)
+    @Published var showClearConfirm: Bool = false
+
+    private var appMetaCache: [String: ResolvedAppMeta] = [:]
+    private var syncObserver: NSObjectProtocol?
+
+    private static let windowsLabels: [String: String] = [
+        "windowsterminal.exe": "Windows 終端機",
+        "wt.exe": "Windows 終端機",
+        "cmd.exe": "命令提示字元",
+        "powershell.exe": "PowerShell",
+        "pwsh.exe": "PowerShell 7",
+        "code.exe": "Visual Studio Code",
+        "cursor.exe": "Cursor",
+        "wezterm-gui.exe": "WezTerm",
+        "alacritty.exe": "Alacritty",
+    ]
 
     init() {
         let cfg = JyutConfig.load()
@@ -159,6 +233,25 @@ final class SettingsViewModel: ObservableObject {
         gdriveClientId = cfg.gdrive_client_id ?? ""
         gdriveClientSecret = cfg.gdrive_client_secret ?? ""
         refreshGDriveStatus()
+        refreshStats()
+        refreshLastSyncText()
+        syncObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name("JyutIMEDidSync"),
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            self?.refreshLastSyncText()
+            self?.reloadFromDisk()
+            if let msg = note.object as? String, !msg.isEmpty {
+                self?.statusMessage = msg
+            }
+        }
+    }
+
+    deinit {
+        if let obs = syncObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     func reloadFromDisk() {
@@ -168,6 +261,8 @@ final class SettingsViewModel: ObservableObject {
         gdriveClientId = cfg.gdrive_client_id ?? ""
         gdriveClientSecret = cfg.gdrive_client_secret ?? ""
         refreshGDriveStatus()
+        refreshStats()
+        refreshLastSyncText()
     }
 
     func refreshGDriveStatus() {
@@ -177,10 +272,34 @@ final class SettingsViewModel: ObservableObject {
         hasBuiltinClientId = st.has_builtin_client_id ?? false
     }
 
+    func refreshStats() {
+        stats = RustEngine.shared.userdbStats()
+    }
+
+    func refreshLastSyncText() {
+        let ts = UserDefaults.standard.double(forKey: "lastSyncAt")
+        if ts <= 0 {
+            lastSyncText = "尚未同步"
+            return
+        }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_HK")
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        lastSyncText = fmt.string(from: Date(timeIntervalSince1970: ts))
+    }
+
     func save() {
-        config.gdrive_client_id = gdriveClientId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : gdriveClientId.trimmingCharacters(in: .whitespacesAndNewlines)
-        config.gdrive_client_secret = gdriveClientSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : gdriveClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cid = gdriveClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sec = gdriveClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        config.gdrive_client_id = cid.isEmpty ? nil : cid
+        config.gdrive_client_secret = sec.isEmpty ? nil : sec
         config.save()
+    }
+
+    func clearLearningHistory() {
+        if RustEngine.shared.clearUserDb() {
+            refreshStats()
+        }
     }
 
     func loginGoogleDrive() {
@@ -230,13 +349,15 @@ final class SettingsViewModel: ObservableObject {
     func syncNow() {
         save()
         isBusy = true
-        statusMessage = "正在同步資料…"
+        statusMessage = "正在背景同步資料…"
         DispatchQueue.global(qos: .userInitiated).async {
             let summary = RustEngine.shared.syncAll()
             DispatchQueue.main.async {
                 self.isBusy = false
                 self.statusMessage = summary.message
                 if summary.ok {
+                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "lastSyncAt")
+                    self.refreshLastSyncText()
                     self.reloadFromDisk()
                 }
             }
@@ -248,24 +369,54 @@ final class SettingsViewModel: ObservableObject {
     }
 
     func activeCustomWords() -> [CustomWordItem] {
-        customWords.entries.filter { !$0.deleted }
+        let q = wordSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return customWords.entries
+            .filter { !$0.deleted }
+            .filter {
+                q.isEmpty || $0.code.lowercased().contains(q) || $0.text.lowercased().contains(q)
+            }
             .sorted { ($0.code, $0.text) < ($1.code, $1.text) }
     }
 
-    func addCustomWord() {
+    func totalCustomWordsCount() -> Int {
+        customWords.entries.filter { !$0.deleted }.count
+    }
+
+    func beginEditWord(_ item: CustomWordItem) {
+        editingOriginal = item
+        newWordCode = item.code
+        newWordText = item.text
+    }
+
+    func cancelEditWord() {
+        editingOriginal = nil
+        newWordCode = ""
+        newWordText = ""
+    }
+
+    func saveCustomWord() {
         let code = newWordCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let text = newWordText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty && !text.isEmpty else { return }
         let now = Int64(Date().timeIntervalSince1970)
+        if let orig = editingOriginal,
+           orig.code.lowercased() != code || orig.text != text,
+           let oldIdx = customWords.entries.firstIndex(where: { $0.code == orig.code && $0.text == orig.text }) {
+            customWords.entries[oldIdx].deleted = true
+            customWords.entries[oldIdx].updated_at = now
+        }
         if let idx = customWords.entries.firstIndex(where: { $0.code.lowercased() == code && $0.text == text }) {
             customWords.entries[idx].deleted = false
             customWords.entries[idx].updated_at = now
         } else {
             customWords.entries.append(CustomWordItem(code: code, text: text, weight: 500_000, updated_at: now, deleted: false))
         }
+        editingOriginal = nil
         newWordCode = ""
         newWordText = ""
         customWords.save()
+        refreshStats()
+        wordStatusMessage = "已儲存詞條「\(text)」。"
     }
 
     func removeCustomWord(_ item: CustomWordItem) {
@@ -274,7 +425,108 @@ final class SettingsViewModel: ObservableObject {
             customWords.entries[idx].deleted = true
             customWords.entries[idx].updated_at = now
             customWords.save()
+            refreshStats()
+            if editingOriginal?.id == item.id {
+                cancelEditWord()
+            }
         }
+    }
+
+    func exportCustomWordsTSV() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "jyutime_custom_words.tsv"
+        panel.allowedContentTypes = [.tabSeparatedText, .plainText]
+        panel.prompt = "匯出"
+        if panel.runModal() == .OK, let url = panel.url {
+            let lines = customWords.entries
+                .filter { !$0.deleted }
+                .sorted { ($0.code, $0.text) < ($1.code, $1.text) }
+                .map { "\($0.code)\t\($0.text)\t\($0.weight)" }
+            let body = lines.joined(separator: "\n") + "\n"
+            do {
+                try body.write(to: url, atomically: true, encoding: .utf8)
+                wordStatusMessage = "已匯出 \(lines.count) 筆詞條至 \(url.lastPathComponent)。"
+            } catch {
+                wordStatusMessage = "匯出失敗：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func importCustomWordsTSV() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.tabSeparatedText, .plainText, .commaSeparatedText]
+        panel.prompt = "匯入"
+        guard panel.runModal() == .OK, let url = panel.url,
+              let content = try? String(contentsOf: url, encoding: .utf8) else { return }
+        let now = Int64(Date().timeIntervalSince1970)
+        var imported = 0
+        for rawLine in content.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            let parts = line.contains("\t") ? line.split(separator: "\t").map(String.init) : line.split(separator: ",").map(String.init)
+            guard parts.count >= 2 else { continue }
+            let code = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let text = parts[1].trimmingCharacters(in: .whitespaces)
+            let weight = (parts.count >= 3 ? Int(parts[2].trimmingCharacters(in: .whitespaces)) : nil) ?? 500_000
+            guard !code.isEmpty && !text.isEmpty else { continue }
+            if let idx = customWords.entries.firstIndex(where: { $0.code.lowercased() == code && $0.text == text }) {
+                customWords.entries[idx].deleted = false
+                customWords.entries[idx].weight = weight
+                customWords.entries[idx].updated_at = now
+            } else {
+                customWords.entries.append(CustomWordItem(code: code, text: text, weight: weight, updated_at: now, deleted: false))
+            }
+            imported += 1
+        }
+        customWords.save()
+        refreshStats()
+        wordStatusMessage = "已成功匯入 \(imported) 筆自訂詞條。"
+    }
+
+    func resolveAppMeta(_ appId: String) -> ResolvedAppMeta {
+        if let cached = appMetaCache[appId] {
+            return cached
+        }
+        let lower = appId.lowercased()
+        let meta: ResolvedAppMeta
+        if lower.hasSuffix(".exe") {
+            meta = ResolvedAppMeta(
+                displayName: Self.windowsLabels[lower] ?? appId,
+                icon: nil,
+                isWindowsExe: true
+            )
+        } else if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: appId) {
+            let name = FileManager.default.displayName(atPath: url.path)
+                .replacingOccurrences(of: ".app", with: "")
+            let icon = NSWorkspace.shared.icon(forFile: url.path)
+            meta = ResolvedAppMeta(displayName: name, icon: icon, isWindowsExe: false)
+        } else {
+            let fallback = appId.split(separator: ".").last.map(String.init) ?? appId
+            meta = ResolvedAppMeta(displayName: fallback, icon: nil, isWindowsExe: false)
+        }
+        appMetaCache[appId] = meta
+        return meta
+    }
+
+    func filteredAppIds() -> [String] {
+        let q = appSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return config.app_options.keys
+            .filter { id in
+                if q.isEmpty { return true }
+                let meta = resolveAppMeta(id)
+                return id.lowercased().contains(q) || meta.displayName.lowercased().contains(q)
+            }
+            .sorted { a, b in
+                let ma = resolveAppMeta(a)
+                let mb = resolveAppMeta(b)
+                if ma.isWindowsExe != mb.isWindowsExe {
+                    return !ma.isWindowsExe
+                }
+                return ma.displayName.localizedCaseInsensitiveCompare(mb.displayName) == .orderedAscending
+            }
     }
 
     func addApp(_ rawId: String) {
@@ -304,44 +556,212 @@ final class SettingsViewModel: ObservableObject {
 struct SettingsView: View {
     @ObservedObject var vm: SettingsViewModel
 
+    private var appIcon: NSImage {
+        Bundle.main.image(forResource: "JyutIME") ?? NSApp.applicationIconImage
+    }
+
+    private var appVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
+    }
+
     var body: some View {
-        TabView {
-            generalTab
-                .tabItem {
-                    Label("一般設定", systemImage: "gearshape")
-                }
-
-            syncTab
-                .tabItem {
-                    Label("雲端同步", systemImage: "icloud")
-                }
-
-            customWordsTab
-                .tabItem {
-                    Label("自訂詞條", systemImage: "text.badge.plus")
-                }
-
-            appsTab
-                .tabItem {
-                    Label("預設英文程式", systemImage: "app.dashed")
-                }
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            detailPane
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .padding(16)
-        .frame(width: 560, height: 470)
+        .frame(width: 720, height: 540)
+        .alert("確認清除所有學習紀錄？", isPresented: $vm.showClearConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("清除紀錄", role: .destructive) {
+                vm.clearLearningHistory()
+            }
+        } message: {
+            Text("此操作會清除本機的個人詞頻及語境 Bigram 紀錄，但不會刪除自訂詞條或偏好設定。")
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(nsImage: appIcon)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 38, height: 38)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("JyutIME")
+                        .font(.system(size: 15, weight: .semibold))
+                    Text("版本 \(appVersion)")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 14)
+            .padding(.bottom, 4)
+
+            VStack(spacing: 4) {
+                ForEach(SettingsSection.allCases) { section in
+                    Button {
+                        vm.selectedSection = section
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: section.symbol)
+                                .frame(width: 18)
+                            Text(section.rawValue)
+                                .font(.system(size: 13, weight: vm.selectedSection == section ? .semibold : .regular))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(vm.selectedSection == section ? Color.accentColor.opacity(0.16) : Color.clear)
+                        )
+                        .foregroundColor(vm.selectedSection == section ? .accentColor : .primary)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+
+            Spacer()
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("已學詞頻：\(vm.stats.phrases) 筆")
+                Text("語境習慣：\(vm.stats.bigrams) 筆")
+                Text("自訂詞條：\(vm.totalCustomWordsCount()) 筆")
+            }
+            .font(.caption2)
+            .foregroundColor(.secondary)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 14)
+        }
+        .frame(width: 182)
+        .frame(maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.65))
+    }
+
+    @ViewBuilder
+    private var detailPane: some View {
+        switch vm.selectedSection {
+        case .general:
+            generalTab
+        case .sync:
+            syncTab
+        case .customWords:
+            customWordsTab
+        case .apps:
+            appsTab
+        }
+    }
+
+    private var candidatePreview: some View {
+        let isVert = vm.config.candidate_layout == "vertical"
+        let fontSize = CGFloat(vm.config.font_size)
+        let smallSize = max(10, fontSize - 4)
+        let items = [("1", "唔該"), ("2", "唔係"), ("3", "唔好")]
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("m goi")
+                .font(.system(size: max(11, fontSize - 3), weight: .medium))
+                .foregroundColor(.primary)
+            Divider()
+            if isVert {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { idx, pair in
+                        previewPill(label: pair.0, text: pair.1, selected: idx == 0, fontSize: fontSize, smallSize: smallSize)
+                    }
+                }
+            } else {
+                HStack(spacing: 6) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { idx, pair in
+                        previewPill(label: pair.0, text: pair.1, selected: idx == 0, fontSize: fontSize, smallSize: smallSize)
+                    }
+                    Text("‹ 1/3 ›")
+                        .font(.system(size: 10).monospacedDigit())
+                        .foregroundColor(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color(nsColor: .controlBackgroundColor))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color(nsColor: .separatorColor), lineWidth: 0.7)
+                )
+        )
+    }
+
+    private func previewPill(label: String, text: String, selected: Bool, fontSize: CGFloat, smallSize: CGFloat) -> some View {
+        HStack(spacing: 4) {
+            Text(label)
+                .font(.system(size: smallSize))
+                .foregroundColor(selected ? .white.opacity(0.85) : .secondary)
+            Text(text)
+                .font(.system(size: fontSize))
+                .foregroundColor(selected ? .white : .primary)
+        }
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(selected ? Color.accentColor : Color.clear)
+        )
     }
 
     private var generalTab: some View {
         Form {
             Section {
-                Toggle("單按 Shift 切換中文／英文模式", isOn: Binding(
+                Picker("候選視窗排列", selection: Binding(
+                    get: { vm.config.candidate_layout },
+                    set: { vm.config.candidate_layout = $0; vm.save() }
+                )) {
+                    Text("橫排").tag("horizontal")
+                    Text("直排").tag("vertical")
+                }
+                .pickerStyle(.segmented)
+
+                HStack {
+                    Text("候選字體大小")
+                    Slider(
+                        value: Binding(
+                            get: { Double(vm.config.font_size) },
+                            set: { vm.config.font_size = Int($0.rounded()); vm.save() }
+                        ),
+                        in: 13...24,
+                        step: 1
+                    )
+                    Text("\(vm.config.font_size) pt")
+                        .monospacedDigit()
+                        .foregroundColor(.secondary)
+                        .frame(width: 44, alignment: .trailing)
+                }
+
+                HStack {
+                    Spacer()
+                    candidatePreview
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+            } header: {
+                Text("候選視窗外觀")
+            }
+
+            Section {
+                Toggle("單按 Shift 切換中文／英文模式（短按防誤觸）", isOn: Binding(
                     get: { vm.config.shift_switch },
                     set: { vm.config.shift_switch = $0; vm.save() }
                 ))
-                Toggle("啟用粵語 Emoji 建議", isOn: Binding(
+                Toggle("啟用 Emoji 建議", isOn: Binding(
                     get: { vm.config.emoji_enabled },
                     set: { vm.config.emoji_enabled = $0; vm.save() }
                 ))
-                Toggle("啟用粵英聯想詞", isOn: Binding(
+                Toggle("啟用個人化聯想詞", isOn: Binding(
                     get: { vm.config.prediction_enabled },
                     set: { vm.config.prediction_enabled = $0; vm.save() }
                 ))
@@ -349,11 +769,6 @@ struct SettingsView: View {
                     get: { vm.config.hk_variants_enabled },
                     set: { vm.config.hk_variants_enabled = $0; vm.save() }
                 ))
-            } header: {
-                Text("輸入體驗")
-            }
-
-            Section {
                 Picker("每頁候選詞數量", selection: Binding(
                     get: { vm.config.page_size },
                     set: { vm.config.page_size = $0; vm.save() }
@@ -363,7 +778,6 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-
                 Stepper(value: Binding(
                     get: { vm.config.auto_space_ttl_secs },
                     set: { vm.config.auto_space_ttl_secs = $0; vm.save() }
@@ -371,19 +785,27 @@ struct SettingsView: View {
                     Text("英文自動空格／智能標點有效時間：\(vm.config.auto_space_ttl_secs) 秒")
                 }
             } header: {
-                Text("候選視窗與中英混打")
+                Text("輸入體驗")
             }
 
             Section {
+                HStack {
+                    Text("組字時按 Ctrl + Delete 可忘記錯誤自學詞，Shift + Tab 可往回選詞。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
                 HStack {
                     Button("開啟設定資料夾") {
                         vm.openConfigFolder()
                     }
                     Spacer()
-                    Text("變更即時生效，無需重新啟動")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                    Button("清除學習紀錄", role: .destructive) {
+                        vm.showClearConfirm = true
+                    }
                 }
+            } header: {
+                Text("資料與維護")
             }
         }
         .formStyle(.grouped)
@@ -396,12 +818,22 @@ struct SettingsView: View {
                     Image(systemName: vm.gdriveConnected ? "checkmark.circle.fill" : "circle.dashed")
                         .foregroundColor(vm.gdriveConnected ? .green : .secondary)
                     if vm.gdriveConnected {
-                        Text("已連線：\(vm.gdriveEmail ?? "Google 帳號")")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("已連線：\(vm.gdriveEmail ?? "Google 帳號")")
+                            Text("上次同步：\(vm.lastSyncText)")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                     } else {
                         Text("尚未登入 Google Drive")
                             .foregroundColor(.secondary)
                     }
                     Spacer()
+                    if vm.isBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                            .padding(.trailing, 4)
+                    }
                     if vm.gdriveConnected {
                         Button("登出") {
                             vm.logoutGoogleDrive()
@@ -424,11 +856,11 @@ struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { vm.save() }
                 }
-                Text("僅存取應用程式專用隱藏空間（appDataFolder），不會讀取您的其他 Google Drive 檔案。")
+                Text("採用無鎖背景快照同步，僅存取應用程式專用隱藏空間（appDataFolder），不會阻塞打字或讀取您的其他檔案。")
                     .font(.caption)
                     .foregroundColor(.secondary)
             } header: {
-                Text("Google Drive 雲端同步（詞頻、習慣、偏好設定及自訂詞條）")
+                Text("Google Drive 雲端同步")
             }
 
             Section {
@@ -451,7 +883,7 @@ struct SettingsView: View {
                 ))
                 .textFieldStyle(.roundedBorder)
             } header: {
-                Text("自動同步選項")
+                Text("自動同步選項（同步詞頻、習慣、外觀偏好及自訂詞條）")
             }
 
             Section {
@@ -500,9 +932,41 @@ struct SettingsView: View {
 
     private var customWordsTab: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("新增個人常用詞彙或簡碼，儲存後即時生效，並隨雲端同步至 Windows 與 macOS。")
-                .font(.caption)
-                .foregroundColor(.secondary)
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("自訂詞條")
+                        .font(.headline)
+                    Text("新增或點擊現有詞條即可編輯，變更即時生效並隨雲端同步。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+                Button("匯入 TSV") {
+                    vm.importCustomWordsTSV()
+                }
+                Button("匯出 TSV") {
+                    vm.exportCustomWordsTSV()
+                }
+            }
+
+            HStack {
+                Image(systemName: "magnifyingglass")
+                    .foregroundColor(.secondary)
+                TextField("搜尋編碼或詞語…", text: $vm.wordSearch)
+                    .textFieldStyle(.plain)
+                if !vm.wordSearch.isEmpty {
+                    Button {
+                        vm.wordSearch = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .controlBackgroundColor)))
 
             List {
                 ForEach(vm.activeCustomWords()) { item in
@@ -513,12 +977,23 @@ struct SettingsView: View {
                         Text(item.text)
                         Spacer()
                         Button {
+                            vm.beginEditWord(item)
+                        } label: {
+                            Image(systemName: "pencil")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        Button {
                             vm.removeCustomWord(item)
                         } label: {
                             Image(systemName: "trash")
                                 .foregroundColor(.secondary)
                         }
                         .buttonStyle(.borderless)
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        vm.beginEditWord(item)
                     }
                 }
             }
@@ -527,33 +1002,82 @@ struct SettingsView: View {
             HStack {
                 TextField("編碼（例如 wfh）", text: $vm.newWordCode)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 160)
+                    .frame(width: 150)
                 TextField("詞語（例如 在家工作）", text: $vm.newWordText)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit {
-                        vm.addCustomWord()
+                        vm.saveCustomWord()
                     }
-                Button("新增") {
-                    vm.addCustomWord()
+                if vm.editingOriginal != nil {
+                    Button("取消") {
+                        vm.cancelEditWord()
+                    }
+                }
+                Button(vm.editingOriginal == nil ? "新增" : "更新") {
+                    vm.saveCustomWord()
                 }
                 .buttonStyle(.borderedProminent)
             }
+
+            if !vm.wordStatusMessage.isEmpty {
+                Text(vm.wordStatusMessage)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
         }
-        .padding(.top, 4)
+        .padding(18)
     }
 
     private var appsTab: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("以下程式啟動時預設為英文模式（進入程式後仍可單按 Shift 隨時切換）：")
-                .font(.caption)
-                .foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("預設英文程式")
+                    .font(.headline)
+                Text("以下程式啟動時預設為英文模式，進入程式後仍可單按 Shift 隨時切換。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+
+            HStack {
+                Image(systemName: "magnifyingglass")
+                    .foregroundColor(.secondary)
+                TextField("搜尋程式名稱或識別碼…", text: $vm.appSearch)
+                    .textFieldStyle(.plain)
+                if !vm.appSearch.isEmpty {
+                    Button {
+                        vm.appSearch = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .controlBackgroundColor)))
 
             List {
-                ForEach(vm.config.app_options.keys.sorted(), id: \.self) { appId in
-                    HStack {
-                        Text(appId)
-                            .font(.system(.body, design: .monospaced))
-                            .lineLimit(1)
+                ForEach(vm.filteredAppIds(), id: \.self) { appId in
+                    let meta = vm.resolveAppMeta(appId)
+                    HStack(spacing: 10) {
+                        if let icon = meta.icon {
+                            Image(nsImage: icon)
+                                .resizable()
+                                .frame(width: 22, height: 22)
+                        } else {
+                            Image(systemName: meta.isWindowsExe ? "desktopcomputer" : "app")
+                                .frame(width: 22, height: 22)
+                                .foregroundColor(.secondary)
+                        }
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(meta.displayName)
+                                .font(.system(size: 13, weight: .medium))
+                            Text(appId)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
                         Spacer()
                         Toggle("", isOn: Binding(
                             get: { vm.config.app_options[appId]?.ascii_mode ?? true },
@@ -594,7 +1118,7 @@ struct SettingsView: View {
                 }
             }
         }
-        .padding(.top, 4)
+        .padding(18)
     }
 }
 
@@ -614,7 +1138,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         let hosting = NSHostingController(rootView: SettingsView(vm: viewModel))
         let win = NSWindow(contentViewController: hosting)
-        win.title = "JyutIME 粵拼 — 設定"
+        win.title = "JyutIME 設定"
         win.styleMask = [.titled, .closable, .miniaturizable]
         win.isReleasedWhenClosed = false
         win.center()

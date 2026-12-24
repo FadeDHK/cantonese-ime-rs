@@ -21,7 +21,7 @@ fn cstr_to_string(ptr: *const c_char) -> Option<String> {
 
 fn response_to_cstr(resp: &ActionResponse) -> *mut c_char {
     let json = serde_json::to_string(resp)
-        .unwrap_or_else(|_| r#"{"handled":false,"commit_text":null,"state":{"preedit":"","cursor_pos":0,"page_candidates":[],"highlighted_index":0,"page_no":0,"has_prev_page":false,"has_next_page":false,"ascii_mode":false,"is_prediction":false,"emoji_enabled":true,"prediction_enabled":true,"hk_variants_enabled":true}}"#.to_string());
+        .unwrap_or_else(|_| r#"{"handled":false,"commit_text":null,"state":{"preedit":"","cursor_pos":0,"page_candidates":[],"highlighted_index":0,"page_no":0,"total_pages":0,"has_prev_page":false,"has_next_page":false,"ascii_mode":false,"is_prediction":false,"emoji_enabled":true,"prediction_enabled":true,"hk_variants_enabled":true,"candidate_layout":"horizontal","font_size":16}}"#.to_string());
     CString::new(json).unwrap().into_raw()
 }
 
@@ -216,17 +216,25 @@ fn json_to_cstr<T: serde::Serialize>(val: &T) -> *mut c_char {
 }
 
 /// Sync user frequencies, personal bigrams, custom words, and preferences.
+/// Captures a lightweight snapshot, drops the engine mutex during network/disk I/O,
+/// then briefly re-locks to merge results so typing is never blocked.
 #[no_mangle]
 pub extern "C" fn jyutime_sync_all(engine: *mut JyutEngine) -> *mut c_char {
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let res = unsafe {
+    let (ud, cfg, udb, cw) = unsafe {
         let mut guard = (*engine).inner.lock().unwrap();
-        guard.sync_all()
+        guard.sync_snapshot()
     };
+    let res = ime_core::gdrive::sync_snapshot_io(ud.as_deref(), &cfg, &udb, &cw);
     let summary = match res {
-        Ok(s) => s,
+        Ok(outcome) => {
+            if let Ok(mut guard) = unsafe { (*engine).inner.lock() } {
+                guard.apply_sync_outcome(&outcome);
+            }
+            outcome.summary
+        }
         Err(msg) => ime_core::SyncSummary {
             ok: false,
             backend: String::new(),
@@ -237,6 +245,38 @@ pub extern "C" fn jyutime_sync_all(engine: *mut JyutEngine) -> *mut c_char {
         },
     };
     json_to_cstr(&summary)
+}
+
+/// Return learned UserDB statistics `{phrases, bigrams, custom_words}` as JSON.
+#[no_mangle]
+pub extern "C" fn jyutime_userdb_stats(engine: *mut JyutEngine) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let (phrases, bigrams, custom_words) = unsafe {
+        let guard = (*engine).inner.lock().unwrap();
+        guard.userdb_stats()
+    };
+    json_to_cstr(&serde_json::json!({
+        "phrases": phrases,
+        "bigrams": bigrams,
+        "custom_words": custom_words
+    }))
+}
+
+/// Clear all learned UserDB frequencies and personal bigrams immediately.
+#[no_mangle]
+pub extern "C" fn jyutime_clear_userdb(engine: *mut JyutEngine) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let mut guard = (*engine).inner.lock().unwrap();
+        guard.clear_userdb();
+    }
+    json_to_cstr(&serde_json::json!({
+        "ok": true
+    }))
 }
 
 /// Return current Google Drive connection status as JSON `{connected, email}`.

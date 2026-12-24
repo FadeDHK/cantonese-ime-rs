@@ -257,32 +257,54 @@ pub fn lookup_cantonese(
     }
 
     // 4b. Single-letter initial fallback (`k`, `g`, `h`, `c`, `t`, `l`, `y`, ...)
+    // Uses pre-indexed O(1) buckets when available (built at bundle load time).
     // Prefers canonical initials (so `c`/`t`/`l` are NOT hijacked by `z -> ch`/`ts`);
     // falls back to derived initials (so `y` -> `j*` works seamlessly).
     if input_len == 1 && out.len() < 8 && trimmed.as_bytes()[0].is_ascii_lowercase() {
         let init = trimmed.as_bytes()[0];
-        let mut canon_seen: HashSet<&str> = HashSet::new();
-        let mut derived_seen: HashSet<&str> = HashSet::new();
-        let mut canonical_inits: Vec<&str> = Vec::new();
-        let mut derived_inits: Vec<&str> = Vec::new();
+        let letter_idx = (init - b'a') as usize;
+        let mut fallback_canon: Vec<&str> = Vec::new();
+        let mut fallback_derived: Vec<&str> = Vec::new();
+        let mut canon_refs: Vec<&str> = Vec::new();
+        let mut derived_refs: Vec<&str> = Vec::new();
 
-        for (surf, targets) in &bundle.syllable_map {
-            if surf.as_bytes().first() != Some(&init) {
-                continue;
-            }
-            for t in targets {
-                if t.tone != 0 {
+        if bundle.canonical_inits_by_letter.len() == 26
+            && bundle.derived_inits_by_letter.len() == 26
+        {
+            canon_refs.extend(
+                bundle.canonical_inits_by_letter[letter_idx]
+                    .iter()
+                    .map(|s| s.as_str()),
+            );
+            derived_refs.extend(
+                bundle.derived_inits_by_letter[letter_idx]
+                    .iter()
+                    .map(|s| s.as_str()),
+            );
+        } else {
+            let mut canon_seen: HashSet<&str> = HashSet::new();
+            let mut derived_seen: HashSet<&str> = HashSet::new();
+            for (surf, targets) in &bundle.syllable_map {
+                if surf.as_bytes().first() != Some(&init) {
                     continue;
                 }
-                let cs = t.canonical.as_str();
-                if cs.as_bytes().first() == Some(&init) {
-                    if canon_seen.insert(cs) {
-                        canonical_inits.push(cs);
+                for t in targets {
+                    if t.tone != 0 {
+                        continue;
                     }
-                } else if derived_seen.insert(cs) {
-                    derived_inits.push(cs);
+                    let cs = t.canonical.as_str();
+                    if cs.as_bytes().first() == Some(&init) {
+                        if canon_seen.insert(cs) {
+                            fallback_canon.push(cs);
+                        }
+                    } else if derived_seen.insert(cs) {
+                        fallback_derived.push(cs);
+                    }
                 }
             }
+            fallback_derived.retain(|cs| !canon_seen.contains(cs));
+            canon_refs = fallback_canon;
+            derived_refs = fallback_derived;
         }
 
         let collect_from = |syls: &[&str], out: &mut Vec<CantMatch>, seen: &mut HashSet<String>| {
@@ -327,13 +349,11 @@ pub fn lookup_cantonese(
             }
         };
 
-        if !canonical_inits.is_empty() {
-            collect_from(&canonical_inits, &mut out, &mut seen_exact);
+        if !canon_refs.is_empty() {
+            collect_from(&canon_refs, &mut out, &mut seen_exact);
         }
-        if out.len() < 8 && !derived_inits.is_empty() {
-            // Avoid repeating syllables already scored from canonical_inits
-            derived_inits.retain(|cs| !canon_seen.contains(cs));
-            collect_from(&derived_inits, &mut out, &mut seen_exact);
+        if out.len() < 8 && !derived_refs.is_empty() {
+            collect_from(&derived_refs, &mut out, &mut seen_exact);
         }
     }
 

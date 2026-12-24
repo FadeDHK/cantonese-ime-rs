@@ -8,6 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 #[derive(Default)]
 pub struct ShiftTapTracker {
     shift_down_only: bool,
+    shift_down_at: Option<std::time::Instant>,
 }
 
 impl ShiftTapTracker {
@@ -19,22 +20,33 @@ impl ShiftTapTracker {
                     || is_down(VK_LWIN.0)
                     || is_down(VK_RWIN.0);
                 self.shift_down_only = !other_mod;
+                self.shift_down_at = if self.shift_down_only {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
             }
         } else {
             self.shift_down_only = false;
+            self.shift_down_at = None;
         }
     }
 
-    /// Returns true if releasing `vk` would complete a pure Shift tap.
+    /// Returns true if releasing `vk` would complete a quick pure Shift tap (< 350ms).
     pub fn would_fire_on_key_up(&self, vk: u16) -> bool {
-        (vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0) && self.shift_down_only
+        if !(vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0) || !self.shift_down_only {
+            return false;
+        }
+        self.shift_down_at
+            .is_some_and(|t| t.elapsed().as_millis() < 350)
     }
 
-    /// Returns true if a pure Left/Right Shift tap just completed.
+    /// Returns true if a quick pure Left/Right Shift tap (< 350ms) just completed.
     pub fn on_key_up(&mut self, vk: u16) -> bool {
         if vk == VK_SHIFT.0 || vk == VK_LSHIFT.0 || vk == VK_RSHIFT.0 {
-            let fired = self.shift_down_only;
+            let fired = self.would_fire_on_key_up(vk);
             self.shift_down_only = false;
+            self.shift_down_at = None;
             fired
         } else {
             false

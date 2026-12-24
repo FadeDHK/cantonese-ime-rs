@@ -4,9 +4,18 @@ import InputMethodKit
 @objc(JyutIMKController)
 final class JyutIMKController: IMKInputController {
     private var shiftDownOnly = false
+    private var shiftDownAt: TimeInterval = 0
     private var hasMarkedText = false
+    private var lastBundleId: String = ""
     private var lastValidAnchorRect: NSRect?
     private weak var activeClient: (any IMKTextInput)?
+
+    private func syncClientApp(_ client: any IMKTextInput) {
+        if let bid = client.bundleIdentifier(), bid != lastBundleId {
+            lastBundleId = bid
+            RustEngine.shared.setClientApp(bid)
+        }
+    }
 
     // InputMethodKit defaults to `.keyDown` only; opt into `.flagsChanged` so Shift tap works!
     override func recognizedEvents(_ sender: Any!) -> Int {
@@ -17,13 +26,19 @@ final class JyutIMKController: IMKInputController {
         super.activateServer(sender)
         if let client = sender as? (any IMKTextInput) {
             activeClient = client
-            if let bid = client.bundleIdentifier() {
-                RustEngine.shared.setClientApp(bid)
-            }
+            lastBundleId = ""
+            syncClientApp(client)
         }
         CandidateWindowController.shared.onSelectCandidate = { [weak self] digit in
             guard let self = self, let client = self.activeClient else { return }
             if let resp = RustEngine.shared.processKey(keycode: 0, ch: digit, modifiers: 0) {
+                self.applyResponse(resp, client: client)
+            }
+        }
+        CandidateWindowController.shared.onPageChange = { [weak self] next in
+            guard let self = self, let client = self.activeClient else { return }
+            let kc: Int32 = next ? 12 : 11
+            if let resp = RustEngine.shared.processKey(keycode: kc, ch: nil, modifiers: 0) {
                 self.applyResponse(resp, client: client)
             }
         }
@@ -74,20 +89,20 @@ final class JyutIMKController: IMKInputController {
             return false
         }
         activeClient = client
-        if let bid = client.bundleIdentifier() {
-            RustEngine.shared.setClientApp(bid)
-        }
+        syncClientApp(client)
 
-        // Pure Left/Right Shift tap toggles Chinese / English
+        // Pure Left/Right Shift tap (< 350ms) toggles Chinese / English
         if event.type == .flagsChanged {
             let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
             let isShiftKey = (event.keyCode == 56 || event.keyCode == 60)
             if isShiftKey {
                 if mods == [.shift] {
                     shiftDownOnly = true
+                    shiftDownAt = Date().timeIntervalSinceReferenceDate
                 } else if mods.isEmpty && shiftDownOnly {
+                    let held = Date().timeIntervalSinceReferenceDate - shiftDownAt
                     shiftDownOnly = false
-                    if let resp = RustEngine.shared.shiftTap() {
+                    if held < 0.35, let resp = RustEngine.shared.shiftTap() {
                         applyResponse(resp, client: client)
                         ModeToastController.shared.show(ascii: resp.state.ascii_mode, anchorRect: caretRect(for: client))
                     }

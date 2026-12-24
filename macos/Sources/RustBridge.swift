@@ -13,6 +13,7 @@ struct CompositionState: Codable {
     let page_candidates: [CandidateItem]
     let highlighted_index: Int
     let page_no: Int
+    let total_pages: Int
     let has_prev_page: Bool
     let has_next_page: Bool
     let ascii_mode: Bool
@@ -20,6 +21,40 @@ struct CompositionState: Codable {
     let emoji_enabled: Bool
     let prediction_enabled: Bool
     let hk_variants_enabled: Bool
+    let candidate_layout: String
+    let font_size: Int
+
+    enum CodingKeys: String, CodingKey {
+        case preedit, cursor_pos, page_candidates, highlighted_index, page_no, total_pages
+        case has_prev_page, has_next_page, ascii_mode, is_prediction
+        case emoji_enabled, prediction_enabled, hk_variants_enabled
+        case candidate_layout, font_size
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        preedit = try c.decodeIfPresent(String.self, forKey: .preedit) ?? ""
+        cursor_pos = try c.decodeIfPresent(Int.self, forKey: .cursor_pos) ?? 0
+        page_candidates = try c.decodeIfPresent([CandidateItem].self, forKey: .page_candidates) ?? []
+        highlighted_index = try c.decodeIfPresent(Int.self, forKey: .highlighted_index) ?? 0
+        page_no = try c.decodeIfPresent(Int.self, forKey: .page_no) ?? 0
+        total_pages = try c.decodeIfPresent(Int.self, forKey: .total_pages) ?? 0
+        has_prev_page = try c.decodeIfPresent(Bool.self, forKey: .has_prev_page) ?? false
+        has_next_page = try c.decodeIfPresent(Bool.self, forKey: .has_next_page) ?? false
+        ascii_mode = try c.decodeIfPresent(Bool.self, forKey: .ascii_mode) ?? false
+        is_prediction = try c.decodeIfPresent(Bool.self, forKey: .is_prediction) ?? false
+        emoji_enabled = try c.decodeIfPresent(Bool.self, forKey: .emoji_enabled) ?? true
+        prediction_enabled = try c.decodeIfPresent(Bool.self, forKey: .prediction_enabled) ?? true
+        hk_variants_enabled = try c.decodeIfPresent(Bool.self, forKey: .hk_variants_enabled) ?? true
+        candidate_layout = try c.decodeIfPresent(String.self, forKey: .candidate_layout) ?? "horizontal"
+        font_size = try c.decodeIfPresent(Int.self, forKey: .font_size) ?? 16
+    }
+}
+
+struct UserDbStats: Codable {
+    let phrases: Int
+    let bigrams: Int
+    let custom_words: Int
 }
 
 struct ActionResponse: Codable {
@@ -174,6 +209,21 @@ final class RustEngine {
         return consume(jyutime_toggle_option(p, name))
     }
 
+    func userdbStats() -> UserDbStats {
+        guard let p = ptr else { return UserDbStats(phrases: 0, bigrams: 0, custom_words: 0) }
+        return consumeJSON(jyutime_userdb_stats(p), as: UserDbStats.self)
+            ?? UserDbStats(phrases: 0, bigrams: 0, custom_words: 0)
+    }
+
+    func clearUserDb() -> Bool {
+        guard let p = ptr else { return false }
+        if let raw = jyutime_clear_userdb(p) {
+            jyutime_free_string(raw)
+            return true
+        }
+        return false
+    }
+
     func syncUserDb() -> Int32 {
         guard let p = ptr else { return -1 }
         return jyutime_sync_userdb(p)
@@ -186,8 +236,8 @@ final class RustEngine {
     private func consumeJSON<T: Decodable>(_ raw: UnsafeMutablePointer<CChar>?, as type: T.Type) -> T? {
         guard let raw = raw else { return nil }
         defer { jyutime_free_string(raw) }
-        let str = String(cString: raw)
-        guard let data = str.data(using: .utf8) else { return nil }
+        let len = strlen(raw)
+        let data = Data(bytesNoCopy: raw, count: len, deallocator: .none)
         return try? decoder.decode(T.self, from: data)
     }
 }

@@ -5,6 +5,7 @@
 //! filtering out Mandarin-only tails while whitelisting HK words like `的士`/`的確`/`目的`.
 
 use crate::dict::{is_emoji_or_symbol_only, CompiledBundle};
+use crate::userdb::UserDb;
 use std::collections::HashSet;
 
 const MANDARIN_CHARS: [char; 14] = [
@@ -138,6 +139,46 @@ pub fn predict_next(bundle: &CompiledBundle, last_text: &str, limit: usize) -> V
     if out.len() < limit {
         if let Some(bg) = lookup_in(&bundle.bigram_predict, trimmed) {
             push_list(bg, &mut out, &mut seen);
+        }
+    }
+    out
+}
+
+/// Predict up to `limit` clean text-only next words, prioritizing personal `UserDb` bigrams first.
+pub fn predict_next_with_userdb(
+    bundle: &CompiledBundle,
+    userdb: &UserDb,
+    last_text: &str,
+    limit: usize,
+    now_epoch: i64,
+) -> Vec<String> {
+    let trimmed = last_text.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return vec![];
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for w in userdb.top_bigrams(trimmed, now_epoch, limit) {
+        if out.len() >= limit {
+            break;
+        }
+        if w.is_empty() || is_emoji_or_symbol_only(&w) || is_mandarin_pred(&w) {
+            continue;
+        }
+        if seen.insert(w.clone()) {
+            out.push(w);
+        }
+    }
+
+    if out.len() < limit {
+        for w in predict_next(bundle, trimmed, limit) {
+            if out.len() >= limit {
+                break;
+            }
+            if seen.insert(w.clone()) {
+                out.push(w);
+            }
         }
     }
     out

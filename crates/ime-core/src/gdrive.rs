@@ -79,6 +79,15 @@ pub struct SyncSummary {
     pub prefs_updated: bool,
 }
 
+/// Self-contained result of network/folder sync I/O executed outside the `Engine` mutex.
+#[derive(Debug, Clone)]
+pub struct SyncIoOutcome {
+    pub summary: SyncSummary,
+    pub merged_userdb: UserDb,
+    pub merged_custom_words: CustomWords,
+    pub synced_prefs: Option<SyncedPrefs>,
+}
+
 fn now_epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -381,29 +390,31 @@ fn ensure_valid_token(
     Ok(tok)
 }
 
-fn find_app_file(access_token: &str, name: &str) -> Result<Option<String>, String> {
-    let q = format!("name='{name}' and trashed=false");
-    let url = format!(
-        "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q={}&fields=files(id,name)&pageSize=1",
-        url_encode(&q)
-    );
-    let val: serde_json::Value = ureq::get(&url)
+fn list_app_files(agent: &ureq::Agent, access_token: &str) -> Result<HashMap<String, String>, String> {
+    let url = "https://www.googleapis.com/drive/v3/files?spaces=appDataFolder&q=trashed%3Dfalse&fields=files(id,name)&pageSize=20";
+    let val: serde_json::Value = agent
+        .get(url)
         .set("Authorization", &format!("Bearer {access_token}"))
         .timeout(Duration::from_secs(20))
         .call()
         .map_err(|e| format!("查詢 Google Drive 檔案失敗：{e}"))?
         .into_json()
         .map_err(|e| format!("解析檔案清單失敗：{e}"))?;
-    Ok(val["files"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(|f| f["id"].as_str())
-        .map(|s| s.to_string()))
+    let mut map = HashMap::new();
+    if let Some(arr) = val["files"].as_array() {
+        for f in arr {
+            if let (Some(name), Some(id)) = (f["name"].as_str(), f["id"].as_str()) {
+                map.insert(name.to_string(), id.to_string());
+            }
+        }
+    }
+    Ok(map)
 }
 
-fn download_app_file(access_token: &str, file_id: &str) -> Result<String, String> {
+fn download_app_file(agent: &ureq::Agent, access_token: &str, file_id: &str) -> Result<String, String> {
     let url = format!("https://www.googleapis.com/drive/v3/files/{file_id}?alt=media");
-    ureq::get(&url)
+    agent
+        .get(&url)
         .set("Authorization", &format!("Bearer {access_token}"))
         .timeout(Duration::from_secs(30))
         .call()
@@ -413,6 +424,7 @@ fn download_app_file(access_token: &str, file_id: &str) -> Result<String, String
 }
 
 fn upload_app_file(
+    agent: &ureq::Agent,
     access_token: &str,
     name: &str,
     json_content: &str,
@@ -430,7 +442,8 @@ fn upload_app_file(
     let ct = format!("multipart/related; boundary={boundary}");
     if let Some(id) = existing_id {
         let url = format!("https://www.googleapis.com/upload/drive/v3/files/{id}?uploadType=multipart");
-        ureq::patch(&url)
+        agent
+            .patch(&url)
             .set("Authorization", &format!("Bearer {access_token}"))
             .set("Content-Type", &ct)
             .timeout(Duration::from_secs(30))
@@ -438,7 +451,8 @@ fn upload_app_file(
             .map_err(|e| format!("更新 Google Drive 檔案失敗：{e}"))?;
     } else {
         let url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart";
-        ureq::post(url)
+        agent
+            .post(url)
             .set("Authorization", &format!("Bearer {access_token}"))
             .set("Content-Type", &ct)
             .timeout(Duration::from_secs(30))
@@ -446,6 +460,39 @@ fn upload_app_file(
             .map_err(|e| format!("上傳 Google Drive 檔案失敗：{e}"))?;
     }
     Ok(())
+}
+
+/// Perform full sync I/O on cloned snapshots with NO `Engine` lock held.
+/// Reuses one `ureq::Agent` (TLS keep-alive), lists `appDataFolder` in a single request,
+/// and skips redundant uploads when serialized JSON matches remote contents.
+pub fn sync_snapshot_io(
+    user_dir: Option<&Path>,
+    config: &Config,
+    userdb: &UserDb,
+    custom_words: &CustomWords,
+) -> Result<SyncIoOutcome, String> {
+    // 1. Prefer Google Drive `appDataFolder` when connected
+    if let Some(dir) = user_dir {
+        if load_token(dir).is_some() {
+            if let Some(cid) = effective_client_id(config.gdrive_client_id.as_deref()) {
+                let csec = effective_client_secret(config.gdrive_client_secret.as_deref());
+                let tok = ensure_valid_token(dir, &cid, csec.as_deref())?;
+                return sync_via_gdrive_snapshot(
+                    &tok.access_token,
+                    config,
+                    userdb.clone(),
+                    custom_words.clone(),
+                );
+            }
+        }
+    }
+
+    // 2. Fallback: local sync folder (`sync_dir`, e.g. Google Drive Desktop / iCloud / OneDrive)
+    if let Some(sync_dir) = config.sync_dir.clone() {
+        return sync_via_folder_snapshot(&sync_dir, config, userdb.clone(), custom_words.clone());
+    }
+
+    Err("尚未登入 Google Drive，亦未設定本機同步資料夾。".to_string())
 }
 
 /// Sync `userdb`, `custom_words`, and `prefs` via Google Drive `appDataFolder` if signed in,
@@ -456,99 +503,124 @@ pub fn sync_all(
     userdb: &mut UserDb,
     custom_words: &mut CustomWords,
 ) -> Result<SyncSummary, String> {
-    // 1. Prefer Google Drive `appDataFolder` when connected
-    if let Some(dir) = user_dir {
-        if load_token(dir).is_some() {
-            if let Some(cid) = effective_client_id(config.gdrive_client_id.as_deref()) {
-                let csec = effective_client_secret(config.gdrive_client_secret.as_deref());
-                let tok = ensure_valid_token(dir, &cid, csec.as_deref())?;
-                return sync_via_gdrive(&tok.access_token, dir, config, userdb, custom_words);
+    let outcome = sync_snapshot_io(user_dir, config, userdb, custom_words)?;
+    userdb.merge_from(&outcome.merged_userdb);
+    let _ = userdb.save_if_dirty();
+    custom_words.merge_from(&outcome.merged_custom_words);
+    let _ = custom_words.save_to_self();
+    if let Some(ref prefs) = outcome.synced_prefs {
+        if config.apply_synced_prefs(prefs) {
+            if let Some(ud) = user_dir {
+                let _ = config.save_to(&ud.join("config.json"));
             }
         }
     }
-
-    // 2. Fallback: local sync folder (`sync_dir`, e.g. Google Drive Desktop / iCloud / OneDrive)
-    if let Some(sync_dir) = config.sync_dir.clone() {
-        return sync_via_folder(&sync_dir, user_dir, config, userdb, custom_words);
-    }
-
-    Err("尚未登入 Google Drive，亦未設定本機同步資料夾。".to_string())
+    Ok(outcome.summary)
 }
 
-fn sync_via_gdrive(
+fn sync_via_gdrive_snapshot(
     access_token: &str,
-    user_dir: &Path,
-    config: &mut Config,
-    userdb: &mut UserDb,
-    custom_words: &mut CustomWords,
-) -> Result<SyncSummary, String> {
+    config: &Config,
+    mut userdb: UserDb,
+    mut custom_words: CustomWords,
+) -> Result<SyncIoOutcome, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(20))
+        .build();
+    let files = list_app_files(&agent, access_token)?;
+
     // UserDB (frequencies + personal bigrams)
     let mut merged_userdb = 0usize;
-    let udb_id = find_app_file(access_token, REMOTE_USERDB)?;
-    if let Some(ref id) = udb_id {
-        if let Ok(raw) = download_app_file(access_token, id) {
+    let udb_id = files.get(REMOTE_USERDB).map(|s| s.as_str());
+    let mut remote_udb_raw: Option<String> = None;
+    if let Some(id) = udb_id {
+        if let Ok(raw) = download_app_file(&agent, access_token, id) {
             if let Ok(remote) = serde_json::from_str::<UserDb>(&raw) {
                 userdb.merge_from(&remote);
                 merged_userdb = 1;
             }
+            remote_udb_raw = Some(raw);
         }
     }
-    let udb_json = serde_json::to_string(userdb).map_err(|e| format!("序列化詞頻失敗：{e}"))?;
-    upload_app_file(access_token, REMOTE_USERDB, &udb_json, udb_id.as_deref())?;
-    let _ = userdb.save_to(&user_dir.join("userdb.json"));
+    let udb_json = serde_json::to_string(&userdb).map_err(|e| format!("序列化詞頻失敗：{e}"))?;
+    let mut uploaded = 0usize;
+    if remote_udb_raw.as_deref() != Some(udb_json.as_str()) {
+        upload_app_file(&agent, access_token, REMOTE_USERDB, &udb_json, udb_id)?;
+        uploaded += 1;
+    }
 
     // Custom words (LWW with tombstone)
-    let cw_id = find_app_file(access_token, REMOTE_CUSTOM)?;
-    if let Some(ref id) = cw_id {
-        if let Ok(raw) = download_app_file(access_token, id) {
+    let cw_id = files.get(REMOTE_CUSTOM).map(|s| s.as_str());
+    let mut remote_cw_raw: Option<String> = None;
+    if let Some(id) = cw_id {
+        if let Ok(raw) = download_app_file(&agent, access_token, id) {
             if let Ok(remote) = serde_json::from_str::<CustomWords>(&raw) {
                 custom_words.merge_from(&remote);
             }
+            remote_cw_raw = Some(raw);
         }
     }
     let cw_json =
-        serde_json::to_string_pretty(custom_words).map_err(|e| format!("序列化自訂詞條失敗：{e}"))?;
-    upload_app_file(access_token, REMOTE_CUSTOM, &cw_json, cw_id.as_deref())?;
-    let _ = custom_words.save_to_self();
+        serde_json::to_string_pretty(&custom_words).map_err(|e| format!("序列化自訂詞條失敗：{e}"))?;
+    if remote_cw_raw.as_deref() != Some(cw_json.as_str()) {
+        upload_app_file(&agent, access_token, REMOTE_CUSTOM, &cw_json, cw_id)?;
+        uploaded += 1;
+    }
 
     // Synced preferences (LWW by `updated_at`)
+    let mut local_cfg = config.clone();
     let mut prefs_updated = false;
-    let prefs_id = find_app_file(access_token, REMOTE_PREFS)?;
-    if let Some(ref id) = prefs_id {
-        if let Ok(raw) = download_app_file(access_token, id) {
+    let mut synced_prefs: Option<SyncedPrefs> = None;
+    let prefs_id = files.get(REMOTE_PREFS).map(|s| s.as_str());
+    let mut remote_prefs_raw: Option<String> = None;
+    if let Some(id) = prefs_id {
+        if let Ok(raw) = download_app_file(&agent, access_token, id) {
             if let Ok(remote) = serde_json::from_str::<SyncedPrefs>(&raw) {
-                if config.apply_synced_prefs(&remote) {
+                if local_cfg.apply_synced_prefs(&remote) {
                     prefs_updated = true;
-                    let _ = config.save_to(&user_dir.join("config.json"));
+                    synced_prefs = Some(remote);
                 }
             }
+            remote_prefs_raw = Some(raw);
         }
     }
-    let prefs_json = serde_json::to_string_pretty(&config.to_synced_prefs())
+    let prefs_json = serde_json::to_string_pretty(&local_cfg.to_synced_prefs())
         .map_err(|e| format!("序列化偏好設定失敗：{e}"))?;
-    upload_app_file(access_token, REMOTE_PREFS, &prefs_json, prefs_id.as_deref())?;
+    if remote_prefs_raw.as_deref() != Some(prefs_json.as_str()) {
+        upload_app_file(&agent, access_token, REMOTE_PREFS, &prefs_json, prefs_id)?;
+        uploaded += 1;
+    }
 
-    Ok(SyncSummary {
-        ok: true,
-        backend: "google_drive".to_string(),
-        message: format!(
-            "Google Drive 同步完成（自訂詞條 {} 筆{}）。",
-            custom_words.active_count(),
-            if prefs_updated { "，已更新偏好設定" } else { "" }
-        ),
-        merged_userdb,
-        custom_words_count: custom_words.active_count(),
-        prefs_updated,
+    let detail = match (prefs_updated, uploaded == 0) {
+        (true, _) => "，已更新偏好設定",
+        (false, true) => "，資料已是最新",
+        _ => "",
+    };
+
+    Ok(SyncIoOutcome {
+        summary: SyncSummary {
+            ok: true,
+            backend: "google_drive".to_string(),
+            message: format!(
+                "Google Drive 同步完成（自訂詞條 {} 筆{detail}）。",
+                custom_words.active_count(),
+            ),
+            merged_userdb,
+            custom_words_count: custom_words.active_count(),
+            prefs_updated,
+        },
+        merged_userdb: userdb,
+        merged_custom_words: custom_words,
+        synced_prefs,
     })
 }
 
-fn sync_via_folder(
+fn sync_via_folder_snapshot(
     sync_dir: &Path,
-    user_dir: Option<&Path>,
-    config: &mut Config,
-    userdb: &mut UserDb,
-    custom_words: &mut CustomWords,
-) -> Result<SyncSummary, String> {
+    config: &Config,
+    mut userdb: UserDb,
+    mut custom_words: CustomWords,
+) -> Result<SyncIoOutcome, String> {
     let merged_userdb = userdb.sync_with_dir(sync_dir, &config.device_id)?;
 
     // Custom words
@@ -561,40 +633,44 @@ fn sync_via_folder(
         }
     }
     custom_words.save_to(&cw_path)?;
-    let _ = custom_words.save_to_self();
 
     // Synced preferences
+    let mut local_cfg = config.clone();
     let mut prefs_updated = false;
+    let mut synced_prefs: Option<SyncedPrefs> = None;
     let prefs_path = sync_dir.join("prefs.json");
     if prefs_path.is_file() {
         if let Ok(raw) = fs::read_to_string(&prefs_path) {
             if let Ok(remote) = serde_json::from_str::<SyncedPrefs>(&raw) {
-                if config.apply_synced_prefs(&remote) {
+                if local_cfg.apply_synced_prefs(&remote) {
                     prefs_updated = true;
-                    if let Some(ud) = user_dir {
-                        let _ = config.save_to(&ud.join("config.json"));
-                    }
+                    synced_prefs = Some(remote);
                 }
             }
         }
     }
-    let prefs_json = serde_json::to_string_pretty(&config.to_synced_prefs())
+    let prefs_json = serde_json::to_string_pretty(&local_cfg.to_synced_prefs())
         .map_err(|e| format!("序列化偏好設定失敗：{e}"))?;
     let tmp = prefs_path.with_extension("json.tmp");
     fs::write(&tmp, prefs_json).map_err(|e| format!("寫入偏好設定失敗：{e}"))?;
     fs::rename(&tmp, &prefs_path).map_err(|e| format!("更新偏好設定失敗：{e}"))?;
 
-    Ok(SyncSummary {
-        ok: true,
-        backend: "folder".to_string(),
-        message: format!(
-            "同步資料夾已完成合併（{} 份詞頻檔，自訂詞條 {} 筆{}）。",
+    Ok(SyncIoOutcome {
+        summary: SyncSummary {
+            ok: true,
+            backend: "folder".to_string(),
+            message: format!(
+                "同步資料夾已完成合併（{} 份詞頻檔，自訂詞條 {} 筆{}）。",
+                merged_userdb,
+                custom_words.active_count(),
+                if prefs_updated { "，已更新偏好設定" } else { "" }
+            ),
             merged_userdb,
-            custom_words.active_count(),
-            if prefs_updated { "，已更新偏好設定" } else { "" }
-        ),
-        merged_userdb,
-        custom_words_count: custom_words.active_count(),
-        prefs_updated,
+            custom_words_count: custom_words.active_count(),
+            prefs_updated,
+        },
+        merged_userdb: userdb,
+        merged_custom_words: custom_words,
+        synced_prefs,
     })
 }

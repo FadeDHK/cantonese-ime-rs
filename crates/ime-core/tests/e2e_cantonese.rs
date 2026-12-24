@@ -696,3 +696,102 @@ fn userdb_debounced_flush() {
     assert!(after.contains("而家"));
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn forget_personal_prediction_shift_tab_url_and_prefs_sync() {
+    use ime_core::{Config, Modifiers};
+
+    let mut eng = load_engine();
+    eng.set_clock_for_test(Some(20_000));
+
+    // 1. `Shift+Tab` moves highlight backwards (wrapping from 0 to last)
+    for ch in "mgoi".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    assert_eq!(eng.state().highlighted_index, 0);
+    eng.process_key(KeyEvent::key(KeyCode::Tab));
+    assert_eq!(eng.state().highlighted_index, 1);
+    eng.process_key(KeyEvent {
+        code: KeyCode::Tab,
+        modifiers: Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        },
+    });
+    assert_eq!(eng.state().highlighted_index, 0);
+
+    // 2. `Ctrl+BackSpace` forgets a wrongly learned word while composing
+    eng.userdb.record("m goi", "唔係", 20_000);
+    eng.userdb.record("m goi", "唔係", 20_000);
+    eng.reset();
+    for ch in "mgoi".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    eng.userdb.record("m goi", "唔該", 20_000);
+    assert!(eng.userdb.boost("m goi", "唔該", 20_000) > 0);
+    let ctrl_bs = KeyEvent {
+        code: KeyCode::BackSpace,
+        modifiers: Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        },
+    };
+    assert!(eng.would_consume_key(&ctrl_bs));
+    let fresp = eng.process_key(ctrl_bs);
+    assert!(fresp.handled);
+    assert_eq!(eng.userdb.boost("m goi", "唔該", 20_000), 0);
+
+    // 3. Personal bigram appears #1 inside the prediction menu
+    eng.reset();
+    eng.userdb.record_bigram("測試詞", "專屬接續", 20_000);
+    eng.userdb.record_bigram("測試詞", "專屬接續", 20_000);
+    let preds = ime_core::predict::predict_next_with_userdb(
+        &CompiledBundle::load_from_file(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/jyutime.dat"),
+        )
+        .unwrap(),
+        &eng.userdb,
+        "測試詞",
+        5,
+        20_000,
+    );
+    assert_eq!(preds.first().map(|s| s.as_str()), Some("專屬接續"));
+
+    // 4. Smart URL / version / filename / email continuity in Chinese mode vs `mgoi.` punctuation
+    for raw in ["google.com", "v0.1.0", "app.tsx", "user@gmail.com"] {
+        eng.reset();
+        for ch in raw.chars() {
+            eng.process_key(KeyEvent::char(ch));
+        }
+        assert_eq!(
+            eng.state().page_candidates.first().map(|c| c.text.as_str()),
+            Some(raw),
+            "expected {raw} intact in Chinese mode, got {:?}",
+            eng.state().page_candidates
+        );
+    }
+    // Normal Cantonese `mgoi.` MUST still commit `唔該。`
+    eng.reset();
+    for ch in "mgoi".chars() {
+        eng.process_key(KeyEvent::char(ch));
+    }
+    let dot_resp = eng.process_key(KeyEvent::char('.'));
+    assert_eq!(dot_resp.commit_text.as_deref(), Some("唔該。"));
+
+    // 5. `Config` + `SyncedPrefs` sync `candidate_layout` & `font_size` with backwards-compatible JSON
+    let legacy_json = r#"{"page_size":6,"emoji_enabled":false,"updated_at":10}"#;
+    let parsed: Config = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.page_size, 6);
+    assert_eq!(parsed.candidate_layout, "horizontal");
+    assert_eq!(parsed.font_size, 16);
+
+    let mut local = Config::default();
+    local.updated_at = 10;
+    let mut remote_cfg = Config::default();
+    remote_cfg.candidate_layout = "vertical".to_string();
+    remote_cfg.font_size = 20;
+    remote_cfg.updated_at = 50;
+    assert!(local.apply_synced_prefs(&remote_cfg.to_synced_prefs()));
+    assert_eq!(local.candidate_layout, "vertical");
+    assert_eq!(local.font_size, 20);
+}

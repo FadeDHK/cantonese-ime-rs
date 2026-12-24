@@ -21,6 +21,10 @@ pub struct SyncedPrefs {
     pub hk_variants_enabled: bool,
     pub shift_switch: bool,
     pub auto_space_ttl_secs: i64,
+    #[serde(default = "default_candidate_layout")]
+    pub candidate_layout: String,
+    #[serde(default = "default_font_size")]
+    pub font_size: u16,
     pub app_options: BTreeMap<String, AppOption>,
     #[serde(default)]
     pub updated_at: i64,
@@ -40,6 +44,10 @@ pub struct Config {
     pub shift_switch: bool,
     #[serde(default = "default_ttl")]
     pub auto_space_ttl_secs: i64,
+    #[serde(default = "default_candidate_layout")]
+    pub candidate_layout: String,
+    #[serde(default = "default_font_size")]
+    pub font_size: u16,
     #[serde(default)]
     pub sync_dir: Option<PathBuf>,
     #[serde(default = "default_device_id")]
@@ -66,6 +74,19 @@ fn default_true() -> bool {
 }
 fn default_ttl() -> i64 {
     10
+}
+fn default_candidate_layout() -> String {
+    "horizontal".to_string()
+}
+fn default_font_size() -> u16 {
+    16
+}
+fn normalize_layout(layout: &str) -> String {
+    if layout == "vertical" {
+        "vertical".to_string()
+    } else {
+        "horizontal".to_string()
+    }
 }
 fn default_auto_sync_interval() -> u64 {
     300
@@ -122,6 +143,8 @@ impl Default for Config {
             hk_variants_enabled: true,
             shift_switch: true,
             auto_space_ttl_secs: default_ttl(),
+            candidate_layout: default_candidate_layout(),
+            font_size: default_font_size(),
             sync_dir: None,
             device_id: default_device_id(),
             auto_sync_enabled: true,
@@ -164,6 +187,8 @@ impl Config {
             hk_variants_enabled: self.hk_variants_enabled,
             shift_switch: self.shift_switch,
             auto_space_ttl_secs: self.auto_space_ttl_secs,
+            candidate_layout: normalize_layout(&self.candidate_layout),
+            font_size: self.font_size.clamp(13, 24),
             app_options: self.app_options.clone(),
             updated_at: self.updated_at,
         }
@@ -180,6 +205,8 @@ impl Config {
         self.hk_variants_enabled = remote.hk_variants_enabled;
         self.shift_switch = remote.shift_switch;
         self.auto_space_ttl_secs = remote.auto_space_ttl_secs.clamp(3, 30);
+        self.candidate_layout = normalize_layout(&remote.candidate_layout);
+        self.font_size = remote.font_size.clamp(13, 24);
         self.app_options = remote.app_options.clone();
         self.updated_at = remote.updated_at;
         true

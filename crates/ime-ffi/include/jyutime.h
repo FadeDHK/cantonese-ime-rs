@@ -28,6 +28,8 @@ void jyutime_flush(JyutEngine *engine);
 char *jyutime_reload_config(JyutEngine *engine);
 char *jyutime_reload_custom_words(JyutEngine *engine);
 char *jyutime_sync_all(JyutEngine *engine);
+char *jyutime_userdb_stats(JyutEngine *engine);
+char *jyutime_clear_userdb(JyutEngine *engine);
 char *jyutime_gdrive_status(JyutEngine *engine);
 char *jyutime_gdrive_login(JyutEngine *engine, const char *client_id, const char *client_secret);
 char *jyutime_gdrive_logout(JyutEngine *engine);

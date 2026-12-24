@@ -322,13 +322,20 @@ impl ITfKeyEventSink_Impl for JyutTextService_Impl {
         let vk = wparam.0 as u16;
         let fired = self.state.borrow_mut().shift_tracker.on_key_up(vk);
         if fired {
-            let resp = {
+            let (hinst, resp) = {
                 let mut st = self.state.borrow_mut();
-                st.engine.as_mut().map(|e| e.handle_shift_tap())
+                let h = st.hinstance;
+                let r = st.engine.as_mut().map(|e| e.handle_shift_tap());
+                (h, r)
             };
             if let (Some(ctx), Some(r)) = (pic, resp) {
                 let sink: ITfCompositionSink = self.to_interface();
                 self.apply_response(ctx, &r, sink);
+                let mut pt = windows::Win32::Foundation::POINT::default();
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                }
+                ui::show_mode_toast(hinst, r.state.ascii_mode, pt.x + 8, pt.y - 38);
             }
         }
         Ok(BOOL(0))

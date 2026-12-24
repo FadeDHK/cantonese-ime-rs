@@ -221,6 +221,92 @@ impl UserDb {
         best
     }
 
+    /// Remove a wrongly learned `(code, text)` entry and flush immediately.
+    pub fn forget(&mut self, code: &str, text: &str) -> bool {
+        if code.is_empty() || text.is_empty() {
+            return false;
+        }
+        let k = Self::key(code, text);
+        let removed = self.entries.remove(&k).is_some();
+        if removed {
+            if let Some(bucket) = self.index.get_mut(code) {
+                bucket.retain(|(t, _, _)| t != text);
+                if bucket.is_empty() {
+                    self.index.remove(code);
+                }
+            }
+            self.dirty = true;
+            let _ = self.flush();
+        }
+        removed
+    }
+
+    /// Return top personal bigram next-word predictions following `prev_commit`.
+    pub fn top_bigrams(&self, prev_commit: &str, now_epoch: i64, limit: usize) -> Vec<String> {
+        if self.bigram_index.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let prev = prev_commit.trim();
+        if prev.is_empty() {
+            return Vec::new();
+        }
+        let mut scored: HashMap<&str, u64> = HashMap::new();
+        let tail2 = last_n_chars(prev, 2);
+        if let Some(bucket) = self.bigram_index.get(tail2) {
+            for (text, count, last_used) in bucket {
+                let s = ((1.0 + *count as f64).ln() * 240_000.0) as u64
+                    + recency_bonus(now_epoch, *last_used);
+                let entry = scored.entry(text.as_str()).or_insert(0);
+                if s > *entry {
+                    *entry = s;
+                }
+            }
+        }
+        let tail1 = last_n_chars(prev, 1);
+        if tail1 != tail2 {
+            if let Some(bucket) = self.bigram_index.get(tail1) {
+                for (text, count, last_used) in bucket {
+                    let s = ((1.0 + *count as f64).ln() * 200_000.0) as u64
+                        + recency_bonus(now_epoch, *last_used);
+                    let entry = scored.entry(text.as_str()).or_insert(0);
+                    if s > *entry {
+                        *entry = s;
+                    }
+                }
+            }
+        }
+        let mut items: Vec<(&str, u64)> = scored.into_iter().collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        items
+            .into_iter()
+            .take(limit)
+            .map(|(t, _)| t.to_string())
+            .collect()
+    }
+
+    /// Return `(phrase_entries, bigram_entries)` counts for settings UI diagnostics.
+    pub fn stats(&self) -> (usize, usize) {
+        let mut phrases = 0usize;
+        let mut bigrams = 0usize;
+        for k in self.entries.keys() {
+            if k.starts_with("@bg\t") {
+                bigrams += 1;
+            } else {
+                phrases += 1;
+            }
+        }
+        (phrases, bigrams)
+    }
+
+    /// Clear all learned phrase frequencies and personal bigrams, persisting immediately.
+    pub fn clear_all(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+        self.bigram_index.clear();
+        self.dirty = true;
+        let _ = self.flush();
+    }
+
     /// Debounced flush: writes only every 20 commits or 30 seconds to avoid blocking Space on disk I/O.
     pub fn maybe_flush(&mut self, now_epoch: i64) -> Result<(), String> {
         if !self.dirty {
@@ -354,5 +440,12 @@ mod tests {
         assert!(recent > old, "recent={recent} should beat old={old}");
         assert!(db.bigram_boost("去", "食", 10_100) > 200_000);
         assert_eq!(db.bigram_boost("買", "食", 10_100), 0);
+        assert_eq!(db.stats(), (1, 1));
+        assert_eq!(db.top_bigrams("去", 10_100, 3), vec!["食"]);
+        assert!(db.forget("sik", "食"));
+        assert!(!db.forget("sik", "食"));
+        assert_eq!(db.boost("sik", "食", 10_100), 0);
+        db.clear_all();
+        assert_eq!(db.stats(), (0, 0));
     }
 }

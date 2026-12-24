@@ -48,7 +48,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let interval = TimeInterval(max(60, cfg.auto_sync_interval_secs))
         if now - lastAutoSyncAt >= interval {
             lastAutoSyncAt = now
-            _ = RustEngine.shared.syncAll()
+            let summary = RustEngine.shared.syncAll()
+            if summary.ok {
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "lastSyncAt")
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: Notification.Name("JyutIMEDidSync"), object: summary.message)
+                }
+            }
         }
     }
 }

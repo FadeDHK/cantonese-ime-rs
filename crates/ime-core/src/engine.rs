@@ -5,7 +5,7 @@ use crate::custom_words::CustomWords;
 use crate::dict::{has_cjk, is_emoji_or_symbol_only, CompiledBundle};
 use crate::english::lookup_english;
 use crate::gdrive::{self, GDriveStatus, SyncSummary};
-use crate::predict::predict_next;
+use crate::predict::predict_next_with_userdb;
 use crate::segmenter::{lookup_cantonese, CantMatchKind};
 use crate::shortcuts::{is_calc_input, lookup_shortcuts, ShortcutPriority};
 use crate::userdb::UserDb;
@@ -85,6 +85,7 @@ pub struct CompositionState {
     pub page_candidates: Vec<CandidateItem>,
     pub highlighted_index: usize,
     pub page_no: usize,
+    pub total_pages: usize,
     pub has_prev_page: bool,
     pub has_next_page: bool,
     pub ascii_mode: bool,
@@ -92,6 +93,8 @@ pub struct CompositionState {
     pub emoji_enabled: bool,
     pub prediction_enabled: bool,
     pub hk_variants_enabled: bool,
+    pub candidate_layout: String,
+    pub font_size: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,17 +395,54 @@ impl Engine {
 
     /// Full sync (userdb + custom words + synced prefs) via Google Drive `appDataFolder` or `sync_dir`.
     pub fn sync_all(&mut self) -> Result<SyncSummary, String> {
+        let (ud, cfg, udb, cw) = self.sync_snapshot();
+        let outcome = gdrive::sync_snapshot_io(ud.as_deref(), &cfg, &udb, &cw)?;
+        self.apply_sync_outcome(&outcome);
+        Ok(outcome.summary)
+    }
+
+    /// Capture lightweight clones under the engine lock so network sync runs lock-free.
+    pub fn sync_snapshot(&mut self) -> (Option<PathBuf>, Config, UserDb, CustomWords) {
         let _ = self.userdb.flush();
-        let res = gdrive::sync_all(
-            self.user_dir.as_deref(),
-            &mut self.config,
-            &mut self.userdb,
-            &mut self.custom_words,
-        );
-        if res.is_ok() && !self.input.is_empty() {
+        (
+            self.user_dir.clone(),
+            self.config.clone(),
+            self.userdb.clone(),
+            self.custom_words.clone(),
+        )
+    }
+
+    /// Merge completed background sync output back into the live engine state.
+    pub fn apply_sync_outcome(&mut self, outcome: &gdrive::SyncIoOutcome) {
+        self.userdb.merge_from(&outcome.merged_userdb);
+        let _ = self.userdb.flush();
+        if self.custom_words.merge_from(&outcome.merged_custom_words) {
+            let _ = self.custom_words.save_to_self();
+        }
+        if let Some(ref prefs) = outcome.synced_prefs {
+            if self.config.apply_synced_prefs(prefs) {
+                if let Some(dir) = &self.user_dir {
+                    let _ = self.config.save_to(&dir.join("config.json"));
+                }
+            }
+        }
+        if !self.input.is_empty() {
             self.refresh_candidates();
         }
-        res
+    }
+
+    /// Return `(learned_phrases, learned_bigrams, active_custom_words)`.
+    pub fn userdb_stats(&self) -> (usize, usize, usize) {
+        let (p, b) = self.userdb.stats();
+        (p, b, self.custom_words.active_count())
+    }
+
+    /// Clear all learned phrase frequencies and personal bigrams immediately.
+    pub fn clear_userdb(&mut self) {
+        self.userdb.clear_all();
+        if !self.input.is_empty() {
+            self.refresh_candidates();
+        }
     }
 
     pub fn gdrive_status(&self) -> GDriveStatus {
@@ -420,6 +460,11 @@ impl Engine {
 
     pub fn state(&self) -> CompositionState {
         let page_size = self.config.page_size.max(1);
+        let total_pages = if self.candidates.is_empty() {
+            0
+        } else {
+            (self.candidates.len() + page_size - 1) / page_size
+        };
         let page_no = self.highlighted / page_size;
         let start = page_no * page_size;
         let end = (start + page_size).min(self.candidates.len());
@@ -460,6 +505,7 @@ impl Engine {
             page_candidates,
             highlighted_index: self.highlighted.saturating_sub(start),
             page_no,
+            total_pages,
             has_prev_page: page_no > 0,
             has_next_page: end < self.candidates.len(),
             ascii_mode: s.ascii_mode,
@@ -467,6 +513,8 @@ impl Engine {
             emoji_enabled: self.config.emoji_enabled,
             prediction_enabled: self.config.prediction_enabled,
             hk_variants_enabled: self.config.hk_variants_enabled,
+            candidate_layout: self.config.candidate_layout.clone(),
+            font_size: self.config.font_size.clamp(13, 24),
         }
     }
 
@@ -481,6 +529,15 @@ impl Engine {
     /// Pure read-only predicate mirroring `process_key_inner`'s `handled` result.
     /// Used by Windows TSF `OnTestKeyDown` so non-consumed keys pass through in 1 press.
     pub fn would_consume_key(&self, ev: &KeyEvent) -> bool {
+        // Ctrl+BackSpace / Ctrl+Delete forgets highlighted learned word while composing
+        if ev.modifiers.ctrl
+            && !ev.modifiers.alt
+            && !ev.modifiers.super_key
+            && !self.input.is_empty()
+            && matches!(ev.code, KeyCode::BackSpace | KeyCode::Delete)
+        {
+            return true;
+        }
         if ev.modifiers.has_shortcut_mod() {
             return false;
         }
@@ -559,6 +616,20 @@ impl Engine {
     fn process_key_inner(&mut self, ev: KeyEvent) -> EngineAction {
         let now = self.now();
         let ttl = self.config.auto_space_ttl_secs;
+
+        // Ctrl+BackSpace / Ctrl+Delete forgets the highlighted candidate from UserDB while composing
+        if ev.modifiers.ctrl
+            && !ev.modifiers.alt
+            && !ev.modifiers.super_key
+            && !self.input.is_empty()
+            && matches!(ev.code, KeyCode::BackSpace | KeyCode::Delete)
+        {
+            self.forget_highlighted();
+            return EngineAction {
+                handled: true,
+                commit_text: None,
+            };
+        }
 
         // Shortcut modifiers (Ctrl/Alt/Super) reset armed flags & pass through
         if ev.modifiers.has_shortcut_mod() {
@@ -855,10 +926,18 @@ impl Engine {
                 }
             }
             KeyCode::Tab => {
-                if self.highlighted + 1 < self.candidates.len() {
-                    self.highlighted += 1;
-                } else {
-                    self.highlighted = 0;
+                if !self.candidates.is_empty() {
+                    if ev.modifiers.shift {
+                        if self.highlighted == 0 {
+                            self.highlighted = self.candidates.len() - 1;
+                        } else {
+                            self.highlighted -= 1;
+                        }
+                    } else if self.highlighted + 1 < self.candidates.len() {
+                        self.highlighted += 1;
+                    } else {
+                        self.highlighted = 0;
+                    }
                 }
                 EngineAction {
                     handled: true,
@@ -886,18 +965,40 @@ impl Engine {
                         commit_text: None,
                     };
                 }
-                // Number selection keys 1..=8
-                if ('1'..='8').contains(&c) && !self.candidates.is_empty() {
-                    let page_size = self.config.page_size.max(1);
+                // Number selection keys 1..=8 (disabled when already typing URL/version like `v0.1.0` or `google.com`)
+                let page_size = self.config.page_size.max(1);
+                let in_paging = self.highlighted >= page_size;
+                let in_url_or_ident = self.input.contains('.') || self.input.contains('@');
+                if !in_url_or_ident && ('1'..='8').contains(&c) && !self.candidates.is_empty() {
                     let page_start = (self.highlighted / page_size) * page_size;
                     let idx = page_start + ((c as u8 - b'1') as usize);
                     if idx < self.candidates.len() {
                         return self.commit_candidate(idx);
                     }
                 }
+                // Smart URL / filename / version / email continuity in Chinese mode
+                let is_url_dot = c == '.' && !in_paging && self.is_url_or_ident_context();
+                let is_url_cont = in_url_or_ident
+                    && (c.is_ascii_alphanumeric()
+                        || matches!(c, '.' | '/' | ':' | '-' | '_' | '@'));
+                let is_email_at = c == '@'
+                    && !self.input.is_empty()
+                    && self
+                        .input
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
+                let is_version_digit = c.is_ascii_digit()
+                    && (self.input == "v" || self.input == "V" || self.input.ends_with('.'));
+                if is_url_dot || is_url_cont || is_email_at || is_version_digit {
+                    self.input.insert(self.cursor, c);
+                    self.cursor += 1;
+                    self.refresh_candidates();
+                    return EngineAction {
+                        handled: true,
+                        commit_text: None,
+                    };
+                }
                 // Standard Rime `-` / `=` paging while composing Cantonese/English (not calculator `=expr`)
-                let page_size = self.config.page_size.max(1);
-                let in_paging = self.highlighted >= page_size;
                 if !self.input.starts_with('=') && !self.candidates.is_empty() {
                     if c == '=' {
                         self.next_page();
@@ -966,6 +1067,39 @@ impl Engine {
                 handled: false,
                 commit_text: None,
             },
+        }
+    }
+
+    fn is_url_or_ident_context(&self) -> bool {
+        if self.input.contains('.')
+            || self.input.contains('@')
+            || self.input.bytes().any(|b| b.is_ascii_digit())
+            || self.input.eq_ignore_ascii_case("www")
+            || self.input.eq_ignore_ascii_case("http")
+            || self.input.eq_ignore_ascii_case("https")
+        {
+            return true;
+        }
+        self.candidates.first().is_some_and(|c| c.is_english)
+    }
+
+    fn forget_highlighted(&mut self) {
+        let Some(cand) = self.candidates.get(self.highlighted).cloned() else {
+            return;
+        };
+        if cand.is_emoji {
+            return;
+        }
+        let raw_lower = self.input.to_lowercase();
+        let mut changed = false;
+        if !cand.learn_code.is_empty() {
+            changed |= self.userdb.forget(&cand.learn_code, &cand.text);
+        }
+        if raw_lower.len() <= 3 && raw_lower != cand.learn_code {
+            changed |= self.userdb.forget(&raw_lower, &cand.text);
+        }
+        if changed {
+            self.refresh_candidates();
         }
     }
 
@@ -1089,7 +1223,13 @@ impl Engine {
             self.session_mut().pred_iters = 0;
             return;
         }
-        let preds = predict_next(&self.bundle, &s.last_commit, self.config.page_size.max(1));
+        let preds = predict_next_with_userdb(
+            &self.bundle,
+            &self.userdb,
+            &s.last_commit,
+            self.config.page_size.max(1),
+            self.now(),
+        );
         if preds.is_empty() {
             return;
         }
@@ -1236,6 +1376,26 @@ impl Engine {
                 }
             }
             self.candidates = out;
+            return;
+        }
+
+        // 3b. Raw URL / email / version / filename (`google.com`, `v0.1.0`, `app.tsx`, `a@b.com`)
+        if raw.contains('.') || raw.contains('@') {
+            let out_txt = if space_armed && !raw.starts_with(' ') {
+                format!(" {raw}")
+            } else {
+                raw.clone()
+            };
+            self.candidates.push(InternalCand {
+                text: out_txt,
+                comment: String::new(),
+                learn_code: String::new(),
+                preedit: raw.clone(),
+                consumed_len: raw.len(),
+                is_english: true,
+                is_emoji: false,
+                is_prediction: false,
+            });
             return;
         }
 

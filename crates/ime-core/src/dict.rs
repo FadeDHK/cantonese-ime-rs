@@ -130,6 +130,10 @@ pub struct CompiledBundle {
     pub symbols: HashMap<String, Vec<String>>,
     /// Known canonical toned syllables (stored for algebra auditing/diagnostics).
     pub canonical_toned_syllables: Vec<String>,
+    /// Pre-indexed canonical syllables grouped by initial ASCII letter (`0..26`, built at load time).
+    pub canonical_inits_by_letter: Vec<Vec<String>>,
+    /// Pre-indexed derived syllables grouped by initial ASCII letter (`0..26`, built at load time).
+    pub derived_inits_by_letter: Vec<Vec<String>>,
 }
 
 fn write_bytes<W: Write>(w: &mut W, data: &[u8]) -> Result<(), String> {
@@ -415,7 +419,7 @@ impl CompiledBundle {
         let meta: BundleMeta =
             bincode::deserialize(&meta_bytes).map_err(|e| format!("deserialize meta error: {e}"))?;
 
-        Ok(Self {
+        let mut bundle = Self {
             code_arena,
             text_arena,
             code_groups,
@@ -433,7 +437,58 @@ impl CompiledBundle {
             bigram_predict: meta.bigram_predict,
             symbols: meta.symbols,
             canonical_toned_syllables: meta.canonical_toned_syllables,
-        })
+            canonical_inits_by_letter: Vec::new(),
+            derived_inits_by_letter: Vec::new(),
+        };
+        bundle.build_initial_indexes();
+        Ok(bundle)
+    }
+
+    /// Pre-index single-letter initials (`a`..`z`) in O(N) once at load time for O(1) first-key lookup.
+    pub fn build_initial_indexes(&mut self) {
+        use std::collections::HashSet;
+        let mut canon_sets: Vec<HashSet<String>> = (0..26).map(|_| HashSet::new()).collect();
+        let mut derived_sets: Vec<HashSet<String>> = (0..26).map(|_| HashSet::new()).collect();
+        for (surf, targets) in &self.syllable_map {
+            let Some(&first) = surf.as_bytes().first() else {
+                continue;
+            };
+            if !first.is_ascii_lowercase() {
+                continue;
+            }
+            let idx = (first - b'a') as usize;
+            for t in targets {
+                if t.tone != 0 {
+                    continue;
+                }
+                if t.canonical.as_bytes().first() == Some(&first) {
+                    canon_sets[idx].insert(t.canonical.clone());
+                } else {
+                    derived_sets[idx].insert(t.canonical.clone());
+                }
+            }
+        }
+        self.canonical_inits_by_letter = (0..26)
+            .map(|i| {
+                let mut v: Vec<String> = canon_sets[i].drain().collect();
+                v.sort();
+                v
+            })
+            .collect();
+        self.derived_inits_by_letter = (0..26)
+            .map(|i| {
+                let cset: HashSet<&str> = self.canonical_inits_by_letter[i]
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect();
+                let mut v: Vec<String> = derived_sets[i]
+                    .drain()
+                    .filter(|s| !cset.contains(s.as_str()))
+                    .collect();
+                v.sort();
+                v
+            })
+            .collect();
     }
 
     #[inline]
