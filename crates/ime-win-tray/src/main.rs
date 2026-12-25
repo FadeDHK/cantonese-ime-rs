@@ -387,11 +387,14 @@ mod win_tray {
         let _ = std::process::Command::new(r"C:\Windows\System32\ctfmon.exe").spawn();
     }
 
+    const TRAY_ICON_RES_ID: usize = 1;
+
     fn add_tray_icon(hwnd: HWND, hinst: HINSTANCE) {
         unsafe {
+            // winresource embeds the .ico at resource ID 1 (MAKEINTRESOURCEW(1)).
             let hicon = LoadImageW(
                 hinst,
-                PCWSTR(std::ptr::dangling::<u16>()),
+                PCWSTR(std::ptr::without_provenance::<u16>(TRAY_ICON_RES_ID)),
                 IMAGE_ICON,
                 32,
                 32,
@@ -608,6 +611,18 @@ mod win_tray {
             if let Ok(h) = mutex {
                 let _ = CloseHandle(h);
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::TRAY_ICON_RES_ID;
+
+        #[test]
+        fn tray_icon_resource_id_is_one_not_u16_align() {
+            let ptr = std::ptr::without_provenance::<u16>(TRAY_ICON_RES_ID);
+            assert_eq!(ptr as usize, 1);
+            assert_ne!(ptr as usize, std::ptr::dangling::<u16>() as usize);
         }
     }
 }
