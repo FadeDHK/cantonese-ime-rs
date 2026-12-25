@@ -1,5 +1,40 @@
 import Foundation
 
+// MARK: - New v0.5.0 C-ABI exports (linked directly against libjyutime_ffi.a)
+
+@_silgen_name("jyutime_userdb_list")
+private func _jyutime_userdb_list(
+    _ engine: OpaquePointer,
+    _ query: UnsafePointer<CChar>?,
+    _ filterBigram: Int32
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("jyutime_userdb_remove")
+private func _jyutime_userdb_remove(
+    _ engine: OpaquePointer,
+    _ rawKey: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("jyutime_check_updates")
+private func _jyutime_check_updates() -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("jyutime_select_candidate")
+private func _jyutime_select_candidate(
+    _ engine: OpaquePointer,
+    _ index: UInt
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("jyutime_page_candidates")
+private func _jyutime_page_candidates(
+    _ engine: OpaquePointer,
+    _ next: Int32
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("jyutime_caps_tap")
+private func _jyutime_caps_tap(
+    _ engine: OpaquePointer
+) -> UnsafeMutablePointer<CChar>?
+
 struct CandidateItem: Codable {
     let label: String
     let text: String
@@ -21,14 +56,21 @@ struct CompositionState: Codable {
     let emoji_enabled: Bool
     let prediction_enabled: Bool
     let hk_variants_enabled: Bool
+    let full_width_punct: Bool
+    let simplified_chinese: Bool
+    let show_jyutping_hint: Bool
+    let win_backdrop_acrylic: Bool
     let candidate_layout: String
+    let candidate_theme: String
+    let candidate_density: String
     let font_size: Int
 
     enum CodingKeys: String, CodingKey {
         case preedit, cursor_pos, page_candidates, highlighted_index, page_no, total_pages
         case has_prev_page, has_next_page, ascii_mode, is_prediction
         case emoji_enabled, prediction_enabled, hk_variants_enabled
-        case candidate_layout, font_size
+        case full_width_punct, simplified_chinese, show_jyutping_hint, win_backdrop_acrylic
+        case candidate_layout, candidate_theme, candidate_density, font_size
     }
 
     init(from decoder: Decoder) throws {
@@ -46,8 +88,65 @@ struct CompositionState: Codable {
         emoji_enabled = try c.decodeIfPresent(Bool.self, forKey: .emoji_enabled) ?? true
         prediction_enabled = try c.decodeIfPresent(Bool.self, forKey: .prediction_enabled) ?? true
         hk_variants_enabled = try c.decodeIfPresent(Bool.self, forKey: .hk_variants_enabled) ?? true
+        full_width_punct = try c.decodeIfPresent(Bool.self, forKey: .full_width_punct) ?? true
+        simplified_chinese = try c.decodeIfPresent(Bool.self, forKey: .simplified_chinese) ?? false
+        show_jyutping_hint = try c.decodeIfPresent(Bool.self, forKey: .show_jyutping_hint) ?? false
+        win_backdrop_acrylic = try c.decodeIfPresent(Bool.self, forKey: .win_backdrop_acrylic) ?? false
         candidate_layout = try c.decodeIfPresent(String.self, forKey: .candidate_layout) ?? "horizontal"
+        candidate_theme = try c.decodeIfPresent(String.self, forKey: .candidate_theme) ?? "system"
+        candidate_density = try c.decodeIfPresent(String.self, forKey: .candidate_density) ?? "comfortable"
         font_size = try c.decodeIfPresent(Int.self, forKey: .font_size) ?? 16
+    }
+}
+
+struct UserDbRow: Codable, Identifiable, Equatable {
+    let raw_key: String
+    let code: String
+    let text: String
+    let count: UInt32
+    let last_used: Int64
+    let is_bigram: Bool
+
+    var id: String { raw_key }
+}
+
+struct UserDbRemoveResult: Codable {
+    let ok: Bool
+    let removed: Bool
+}
+
+struct UpdateCheckResult: Codable, Equatable {
+    let current_version: String?
+    let latest_version: String?
+    let has_update: Bool
+    let release_url: String?
+    let error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case current_version, latest_version, has_update, release_url, error
+    }
+
+    init(
+        current_version: String? = nil,
+        latest_version: String? = nil,
+        has_update: Bool = false,
+        release_url: String? = nil,
+        error: String? = nil
+    ) {
+        self.current_version = current_version
+        self.latest_version = latest_version
+        self.has_update = has_update
+        self.release_url = release_url
+        self.error = error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        current_version = try c.decodeIfPresent(String.self, forKey: .current_version)
+        latest_version = try c.decodeIfPresent(String.self, forKey: .latest_version)
+        has_update = try c.decodeIfPresent(Bool.self, forKey: .has_update) ?? false
+        release_url = try c.decodeIfPresent(String.self, forKey: .release_url)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
     }
 }
 
@@ -197,6 +296,51 @@ final class RustEngine {
     func shiftTap() -> ActionResponse? {
         guard let p = ptr else { return nil }
         return consume(jyutime_shift_tap(p))
+    }
+
+    func capsTap() -> ActionResponse? {
+        guard let p = ptr else { return nil }
+        return consume(_jyutime_caps_tap(p))
+    }
+
+    func selectCandidate(index: Int) -> ActionResponse? {
+        guard let p = ptr, index >= 0 else { return nil }
+        return consume(_jyutime_select_candidate(p, UInt(index)))
+    }
+
+    func pageCandidates(next: Bool) -> ActionResponse? {
+        guard let p = ptr else { return nil }
+        return consume(_jyutime_page_candidates(p, next ? 1 : 0))
+    }
+
+    /// List learned UserDB rows (capped at 500).
+    /// `filterBigram`: `nil` = all, `false` = phrases only, `true` = bigrams only.
+    func listUserDbEntries(query: String = "", filterBigram: Bool? = nil) -> [UserDbRow] {
+        guard let p = ptr else { return [] }
+        let flag: Int32
+        switch filterBigram {
+        case .some(false): flag = 0
+        case .some(true): flag = 1
+        case .none: flag = -1
+        }
+        let raw: UnsafeMutablePointer<CChar>? = query.withCString {
+            _jyutime_userdb_list(p, $0, flag)
+        }
+        return consumeJSON(raw, as: [UserDbRow].self) ?? []
+    }
+
+    func removeUserDbEntry(rawKey: String) -> Bool {
+        guard let p = ptr, !rawKey.isEmpty else { return false }
+        let raw: UnsafeMutablePointer<CChar>? = rawKey.withCString {
+            _jyutime_userdb_remove(p, $0)
+        }
+        return consumeJSON(raw, as: UserDbRemoveResult.self)?.removed ?? false
+    }
+
+    /// Check GitHub Releases for a newer version (blocking HTTP — call on a background queue).
+    func checkUpdates() -> UpdateCheckResult {
+        return consumeJSON(_jyutime_check_updates(), as: UpdateCheckResult.self)
+            ?? UpdateCheckResult(error: "檢查更新回應解析失敗。")
     }
 
     func reset() -> ActionResponse? {

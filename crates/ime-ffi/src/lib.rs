@@ -36,7 +36,7 @@ fn string_into_cstr(json: String) -> *mut c_char {
 
 fn response_to_cstr(resp: &ActionResponse) -> *mut c_char {
     let json = serde_json::to_string(resp)
-        .unwrap_or_else(|_| r#"{"handled":false,"commit_text":null,"state":{"preedit":"","cursor_pos":0,"page_candidates":[],"highlighted_index":0,"page_no":0,"total_pages":0,"has_prev_page":false,"has_next_page":false,"ascii_mode":false,"is_prediction":false,"emoji_enabled":true,"prediction_enabled":true,"hk_variants_enabled":true,"candidate_layout":"horizontal","font_size":16}}"#.to_string());
+        .unwrap_or_else(|_| r#"{"handled":false,"commit_text":null,"state":{"preedit":"","cursor_pos":0,"page_candidates":[],"highlighted_index":0,"page_no":0,"total_pages":0,"has_prev_page":false,"has_next_page":false,"ascii_mode":false,"is_prediction":false,"emoji_enabled":true,"prediction_enabled":true,"hk_variants_enabled":true,"full_width_punct":true,"simplified_chinese":false,"show_jyutping_hint":false,"win_backdrop_acrylic":false,"candidate_layout":"horizontal","candidate_theme":"system","candidate_density":"comfortable","font_size":16}}"#.to_string());
     string_into_cstr(json)
 }
 
@@ -276,6 +276,161 @@ pub extern "C" fn jyutime_userdb_stats(engine: *mut JyutEngine) -> *mut c_char {
     }))
 }
 
+#[derive(serde::Serialize)]
+struct UserDbRowDto {
+    raw_key: String,
+    code: String,
+    text: String,
+    count: u32,
+    last_used: i64,
+    is_bigram: bool,
+}
+
+const USERDB_LIST_LIMIT: usize = 500;
+
+/// List learned UserDB entries as a JSON array of `UserDbRow` (capped at 500).
+/// `filter_bigram`: `-1` = all, `0` = phrases only, `1` = bigrams only.
+#[no_mangle]
+pub extern "C" fn jyutime_userdb_list(
+    engine: *mut JyutEngine,
+    query: *const c_char,
+    filter_bigram: c_int,
+) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let q = cstr_as_str(query).unwrap_or("");
+    let filter = match filter_bigram {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    let rows: Vec<UserDbRowDto> = {
+        let guard = unsafe { lock_guard(&*engine) };
+        guard
+            .userdb
+            .list_entries(q, filter)
+            .into_iter()
+            .take(USERDB_LIST_LIMIT)
+            .map(|r| UserDbRowDto {
+                raw_key: r.raw_key,
+                code: r.code,
+                text: r.text,
+                count: r.count,
+                last_used: r.last_used,
+                is_bigram: r.is_bigram,
+            })
+            .collect()
+    };
+    json_to_cstr(&rows)
+}
+
+/// Remove a single learned UserDB entry by raw key, flushing its tombstone to disk
+/// and invalidating the engine's Viterbi cache. Returns JSON `{ok, removed}`.
+#[no_mangle]
+pub extern "C" fn jyutime_userdb_remove(
+    engine: *mut JyutEngine,
+    raw_key: *const c_char,
+) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let key = cstr_as_str(raw_key).unwrap_or("");
+    let removed = if key.is_empty() {
+        false
+    } else {
+        let mut guard = unsafe { lock_guard(&*engine) };
+        let ok = guard.userdb.remove_key(key);
+        if ok {
+            guard.merge_userdb_from_disk();
+        }
+        ok
+    };
+    json_to_cstr(&serde_json::json!({
+        "ok": removed,
+        "removed": removed
+    }))
+}
+
+/// Check GitHub Releases for a newer version of JyutIME.
+/// Returns JSON `UpdateInfo` or `{"error": "..."}`.
+#[no_mangle]
+pub extern "C" fn jyutime_check_updates() -> *mut c_char {
+    let out = match ime_core::update_check::check_latest_release(env!("CARGO_PKG_VERSION")) {
+        Ok(info) => serde_json::json!({
+            "current_version": info.current_version,
+            "latest_version": info.latest_version,
+            "has_update": info.has_update,
+            "release_url": info.release_url
+        }),
+        Err(msg) => serde_json::json!({
+            "error": msg
+        }),
+    };
+    json_to_cstr(&out)
+}
+
+/// Directly select and commit the candidate at `index` on the current page.
+#[no_mangle]
+pub extern "C" fn jyutime_select_candidate(
+    engine: *mut JyutEngine,
+    index: usize,
+) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let resp = {
+        let mut guard = unsafe { lock_guard(&*engine) };
+        guard.select_page_candidate(index)
+    };
+    response_to_cstr(&resp)
+}
+
+/// Directly turn the candidate page (`next != 0` = next page, `0` = previous page).
+#[no_mangle]
+pub extern "C" fn jyutime_page_candidates(
+    engine: *mut JyutEngine,
+    next: c_int,
+) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let resp = {
+        let mut guard = unsafe { lock_guard(&*engine) };
+        guard.page_move(next != 0)
+    };
+    response_to_cstr(&resp)
+}
+
+/// Toggle `ascii_mode` on a CapsLock tap when `caps_lock_switch` is enabled.
+/// Matches Windows CapsLock tap semantics (commits raw preedit and flips mode
+/// even if `shift_switch` is disabled).
+#[no_mangle]
+pub extern "C" fn jyutime_caps_tap(engine: *mut JyutEngine) -> *mut c_char {
+    if engine.is_null() {
+        return std::ptr::null_mut();
+    }
+    let resp = {
+        let mut guard = unsafe { lock_guard(&*engine) };
+        if !guard.caps_lock_switch_enabled() {
+            ActionResponse {
+                handled: false,
+                commit_text: None,
+                state: guard.state(),
+            }
+        } else {
+            let prev_ascii = guard.state().ascii_mode;
+            let was_shift = guard.config.shift_switch;
+            guard.config.shift_switch = true;
+            let mut r = guard.handle_shift_tap();
+            guard.config.shift_switch = was_shift;
+            r.handled = r.state.ascii_mode != prev_ascii || r.commit_text.is_some();
+            r
+        }
+    };
+    response_to_cstr(&resp)
+}
+
 /// Clear all learned UserDB frequencies and personal bigrams immediately.
 #[no_mangle]
 pub extern "C" fn jyutime_clear_userdb(engine: *mut JyutEngine) -> *mut c_char {
@@ -424,5 +579,198 @@ pub extern "C" fn jyutime_free_string(ptr: *mut c_char) {
         unsafe {
             drop(CString::from_raw(ptr));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_user_dir(prefix: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "jyutime_ffi_{prefix}_{}_{}",
+            std::process::id(),
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn create_test_engine(user_dir: &Path) -> *mut JyutEngine {
+        let dat = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/jyutime.dat");
+        let dat_c = CString::new(dat.to_string_lossy().into_owned()).unwrap();
+        let dir_c = CString::new(user_dir.to_string_lossy().into_owned()).unwrap();
+        let eng = jyutime_create(dat_c.as_ptr(), dir_c.as_ptr());
+        assert!(!eng.is_null(), "jyutime_create failed with {:?}", dat);
+        eng
+    }
+
+    fn take_json(ptr: *mut c_char) -> serde_json::Value {
+        assert!(!ptr.is_null(), "unexpected null JSON string pointer");
+        let s = unsafe { CStr::from_ptr(ptr).to_str().unwrap().to_owned() };
+        jyutime_free_string(ptr);
+        serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid json {s:?}: {e}"))
+    }
+
+    fn type_ascii(eng: *mut JyutEngine, text: &str) -> serde_json::Value {
+        let mut last = serde_json::Value::Null;
+        for ch in text.chars() {
+            let cs = CString::new(ch.to_string()).unwrap();
+            last = take_json(jyutime_process_key(eng, 0, cs.as_ptr(), 0));
+        }
+        last
+    }
+
+    #[test]
+    fn get_state_includes_v050_fields() {
+        let dir = temp_user_dir("state");
+        let eng = create_test_engine(&dir);
+        let val = take_json(jyutime_get_state(eng));
+        let st = &val["state"];
+        assert!(st.get("candidate_theme").is_some());
+        assert!(st.get("candidate_density").is_some());
+        assert!(st.get("full_width_punct").is_some());
+        assert!(st.get("simplified_chinese").is_some());
+        assert!(st.get("show_jyutping_hint").is_some());
+        assert_eq!(st["candidate_theme"], "system");
+        assert_eq!(st["candidate_density"], "comfortable");
+        assert_eq!(st["full_width_punct"], true);
+        assert_eq!(st["simplified_chinese"], false);
+        assert_eq!(st["show_jyutping_hint"], false);
+        jyutime_destroy(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn userdb_list_and_remove_filter_and_persist() {
+        let dir = temp_user_dir("userdb");
+        let eng = create_test_engine(&dir);
+        {
+            let mut guard = unsafe { lock_guard(&*eng) };
+            guard.userdb.record("nei hou", "你好", 1_000);
+            guard.userdb.record("m goi", "唔該", 2_000);
+            guard.userdb.record_bigram("去", "食", 3_000);
+            guard.flush();
+        }
+
+        let all = take_json(jyutime_userdb_list(eng, std::ptr::null(), -1));
+        assert_eq!(all.as_array().unwrap().len(), 3);
+
+        let phrases = take_json(jyutime_userdb_list(eng, std::ptr::null(), 0));
+        assert_eq!(phrases.as_array().unwrap().len(), 2);
+        assert!(phrases
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["is_bigram"] == false));
+
+        let bigrams = take_json(jyutime_userdb_list(eng, std::ptr::null(), 1));
+        assert_eq!(bigrams.as_array().unwrap().len(), 1);
+        assert_eq!(bigrams[0]["is_bigram"], true);
+        assert_eq!(bigrams[0]["text"], "食");
+
+        let q = CString::new("唔該").unwrap();
+        let filtered = take_json(jyutime_userdb_list(eng, q.as_ptr(), -1));
+        assert_eq!(filtered.as_array().unwrap().len(), 1);
+        let raw_key = filtered[0]["raw_key"].as_str().unwrap().to_string();
+
+        let key_c = CString::new(raw_key.as_str()).unwrap();
+        let rm1 = take_json(jyutime_userdb_remove(eng, key_c.as_ptr()));
+        assert_eq!(rm1["ok"], true);
+        assert_eq!(rm1["removed"], true);
+
+        let rm2 = take_json(jyutime_userdb_remove(eng, key_c.as_ptr()));
+        assert_eq!(rm2["ok"], false);
+        assert_eq!(rm2["removed"], false);
+
+        let after = take_json(jyutime_userdb_list(eng, std::ptr::null(), 0));
+        assert_eq!(after.as_array().unwrap().len(), 1);
+
+        let disk = fs::read_to_string(dir.join("userdb.json")).unwrap();
+        let disk_json: serde_json::Value = serde_json::from_str(&disk).unwrap();
+        assert!(disk_json["deleted_keys"].get(&raw_key).is_some());
+
+        // Null pointer guards
+        assert!(jyutime_userdb_list(std::ptr::null_mut(), std::ptr::null(), -1).is_null());
+        assert!(jyutime_userdb_remove(std::ptr::null_mut(), key_c.as_ptr()).is_null());
+
+        jyutime_destroy(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn select_candidate_and_page_candidates_work() {
+        let dir = temp_user_dir("select_page");
+        let eng = create_test_engine(&dir);
+
+        let typed = type_ascii(eng, "si");
+        let st = &typed["state"];
+        assert!(
+            st["total_pages"].as_u64().unwrap() >= 2,
+            "expected multiple pages for 'si', got {st}"
+        );
+        assert_eq!(st["page_no"], 0);
+
+        let next = take_json(jyutime_page_candidates(eng, 1));
+        assert_eq!(next["handled"], true);
+        assert_eq!(next["state"]["page_no"], 1);
+        let expected_text = next["state"]["page_candidates"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let prev = take_json(jyutime_page_candidates(eng, 0));
+        assert_eq!(prev["handled"], true);
+        assert_eq!(prev["state"]["page_no"], 0);
+
+        // Move back to page 1 and directly select candidate 0 on that page
+        let _ = take_json(jyutime_page_candidates(eng, 1));
+        let sel = take_json(jyutime_select_candidate(eng, 0));
+        assert_eq!(sel["handled"], true);
+        assert_eq!(sel["commit_text"].as_str(), Some(expected_text.as_str()));
+
+        // Null pointer guards
+        assert!(jyutime_select_candidate(std::ptr::null_mut(), 0).is_null());
+        assert!(jyutime_page_candidates(std::ptr::null_mut(), 1).is_null());
+
+        jyutime_destroy(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn caps_tap_respects_config_flag() {
+        let dir = temp_user_dir("caps");
+        let eng = create_test_engine(&dir);
+        let opt = CString::new("caps_lock_switch").unwrap();
+
+        // Disabled by default -> no-op
+        let r0 = take_json(jyutime_caps_tap(eng));
+        assert_eq!(r0["handled"], false);
+        assert_eq!(r0["state"]["ascii_mode"], false);
+
+        // Enable caps_lock_switch and disable shift_switch -> CapsLock still toggles
+        let _ = take_json(jyutime_toggle_option(eng, opt.as_ptr()));
+        {
+            let mut guard = unsafe { lock_guard(&*eng) };
+            guard.config.shift_switch = false;
+        }
+        let r1 = take_json(jyutime_caps_tap(eng));
+        assert_eq!(r1["handled"], true);
+        assert_eq!(r1["state"]["ascii_mode"], true);
+
+        let r2 = take_json(jyutime_caps_tap(eng));
+        assert_eq!(r2["handled"], true);
+        assert_eq!(r2["state"]["ascii_mode"], false);
+
+        assert!(jyutime_caps_tap(std::ptr::null_mut()).is_null());
+
+        jyutime_destroy(eng);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

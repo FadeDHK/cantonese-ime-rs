@@ -9,6 +9,7 @@ _ = RustEngine.shared
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var autoSyncTimer: Timer?
+    private let syncLock = NSLock()
     private var lastAutoSyncAt: TimeInterval = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -46,14 +47,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let now = Date().timeIntervalSince1970
         let interval = TimeInterval(max(60, cfg.auto_sync_interval_secs))
-        if now - lastAutoSyncAt >= interval {
+        syncLock.lock()
+        let shouldRun = (now - lastAutoSyncAt) >= interval
+        if shouldRun {
             lastAutoSyncAt = now
-            let summary = RustEngine.shared.syncAll()
-            if summary.ok {
-                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "lastSyncAt")
-                DispatchQueue.main.async {
-                    NotificationCenter.default.post(name: Notification.Name("JyutIMEDidSync"), object: summary.message)
-                }
+        }
+        syncLock.unlock()
+        guard shouldRun else { return }
+
+        let summary = RustEngine.shared.syncAll()
+        if summary.ok {
+            UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "lastSyncAt")
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Notification.Name("JyutIMEDidSync"), object: summary.message)
             }
         }
     }
