@@ -2,6 +2,7 @@
 //! Eliminates heap copies of arenas, phrase/english/abbrev tables, and metadata `HashMap`s
 //! so runtime memory footprint drops from ~81 MB to ~15–22 MB and cold start drops to < 2 ms.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 #[cfg(not(any(unix, windows)))]
@@ -9,6 +10,7 @@ use std::io::Read;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::OnceLock;
 
 pub const BUNDLE_MAGIC: &[u8; 8] = b"JYUTIME3";
 pub const PHRASE_FLAG_PURE_CJK: u8 = 1 << 0;
@@ -307,14 +309,19 @@ fn u64_at(bytes: &[u8], off: usize) -> u64 {
 }
 
 #[inline]
-fn str_at(arena: &[u8], off: u32, len: u16) -> &str {
+fn bytes_at(arena: &[u8], off: u32, len: u16) -> &[u8] {
     let s = off as usize;
     let e = s.saturating_add(len as usize);
     if e <= arena.len() {
-        std::str::from_utf8(&arena[s..e]).unwrap_or("")
+        &arena[s..e]
     } else {
-        ""
+        &[]
     }
+}
+
+#[inline]
+fn str_at(arena: &[u8], off: u32, len: u16) -> &str {
+    std::str::from_utf8(bytes_at(arena, off, len)).unwrap_or("")
 }
 
 #[inline]
@@ -323,9 +330,7 @@ fn str_at_u8(arena: &[u8], off: u32, len: u8) -> &str {
 }
 
 #[inline]
-fn cmp_prefix_space(code: &str, prefix: &str) -> std::cmp::Ordering {
-    let cb = code.as_bytes();
-    let pb = prefix.as_bytes();
+fn cmp_prefix_space_bytes(cb: &[u8], pb: &[u8]) -> std::cmp::Ordering {
     let min_len = cb.len().min(pb.len());
     match cb[..min_len].cmp(&pb[..min_len]) {
         std::cmp::Ordering::Equal => {
@@ -340,34 +345,62 @@ fn cmp_prefix_space(code: &str, prefix: &str) -> std::cmp::Ordering {
 }
 
 #[inline]
-fn starts_with_prefix_space(code: &str, prefix: &str) -> bool {
-    let cb = code.as_bytes();
-    let pb = prefix.as_bytes();
+fn starts_with_prefix_space_bytes(cb: &[u8], pb: &[u8]) -> bool {
     cb.len() > pb.len() && cb[..pb.len()] == *pb && cb[pb.len()] == b' '
 }
 
 #[inline]
-fn binary_search_group(bytes: &[u8], groups: SectionSpan, arena: &[u8], target: &str) -> Option<(usize, usize)> {
-    let mut lo = 0usize;
-    let mut hi = groups.count;
+fn second_byte_rank(b: &[u8]) -> usize {
+    if b.len() < 2 || b[1] < b'a' {
+        0
+    } else if b[1] <= b'z' {
+        1 + (b[1] - b'a') as usize
+    } else {
+        27
+    }
+}
+
+#[inline]
+fn binary_search_group_range(
+    bytes: &[u8],
+    groups: SectionSpan,
+    arena: &[u8],
+    target: &str,
+    mut lo: usize,
+    mut hi: usize,
+) -> Option<Range<usize>> {
+    let tb = target.as_bytes();
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let g_off = groups.off + mid * 12;
         let key_off = u32_at(bytes, g_off);
         let key_len = u16_at(bytes, g_off + 4);
-        let key = str_at(arena, key_off, key_len);
-        match key.cmp(target) {
+        let key = bytes_at(arena, key_off, key_len);
+        match key.cmp(tb) {
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
             std::cmp::Ordering::Equal => {
                 let count = u16_at(bytes, g_off + 6) as usize;
                 let start = u32_at(bytes, g_off + 8) as usize;
-                return Some((start, count));
+                return Some(start..(start + count));
             }
         }
     }
     None
 }
+
+#[inline]
+fn binary_search_group(
+    bytes: &[u8],
+    groups: SectionSpan,
+    arena: &[u8],
+    target: &str,
+) -> Option<(usize, usize)> {
+    binary_search_group_range(bytes, groups, arena, target, 0, groups.count)
+        .map(|r| (r.start, r.end - r.start))
+}
+
+const HK_VAR_TABLE_SIZE: usize = 128; // power of 2, > 2x 61 entries
 
 // ---------------------------------------------------------------------------
 // Zero-copy runtime dictionary (`CompiledBundle`)
@@ -376,6 +409,17 @@ fn binary_search_group(bytes: &[u8], groups: SectionSpan, arena: &[u8], target: 
 pub struct CompiledBundle {
     backing: BackingBytes,
     secs: [SectionSpan; NUM_SECTIONS],
+    /// Monotonic first-byte bounds `[a..=z]` + end sentinel for O(1) range narrowing.
+    code_1b: [u32; 27],
+    /// Lazy 2-byte sub-bounds per first letter `'a'..='z'` inside `SEC_CODE_GROUPS`.
+    code_2b: [OnceLock<Box<[u32; 29]>>; 26],
+    en_1b: [u32; 27],
+    syl_1b: [u32; 27],
+    abbrev_1b: [u32; 27],
+    /// Open-addressed L1-resident table for `SEC_HK_VARIANTS` (0 key = empty slot).
+    hk_var_table: [(u32, u32); HK_VAR_TABLE_SIZE],
+    hk_var_min: u32,
+    hk_var_max: u32,
 }
 
 impl CompiledBundle {
@@ -433,7 +477,169 @@ impl CompiledBundle {
             }
             *sec = SectionSpan { off, count };
         }
-        Ok(Self { backing, secs })
+        // Build O(1) first-byte index tables (purely in-memory, zero file format change)
+        let build_1b_group = |groups: SectionSpan, arena_sec: SectionSpan| -> [u32; 27] {
+            let arena = &buf[arena_sec.off..arena_sec.off + arena_sec.count];
+            let mut tbl = [0u32; 27];
+            let mut prev = 0usize;
+            for (i, slot) in tbl.iter_mut().enumerate() {
+                let target = b'a' + i as u8;
+                let mut lo = prev;
+                let mut hi = groups.count;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let g_off = groups.off + mid * 12;
+                    let key = bytes_at(arena, u32_at(buf, g_off), u16_at(buf, g_off + 4));
+                    let fb = key.first().copied().unwrap_or(0);
+                    if fb < target {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                *slot = lo as u32;
+                prev = lo;
+            }
+            tbl
+        };
+        let code_1b = build_1b_group(secs[SEC_CODE_GROUPS], secs[SEC_CODE_ARENA]);
+        let syl_1b = build_1b_group(secs[SEC_SYL_GROUPS], secs[SEC_META_ARENA]);
+
+        let en_1b = {
+            let groups = secs[SEC_ENGLISH];
+            let arena = &buf[secs[SEC_EN_ARENA].off..secs[SEC_EN_ARENA].off + secs[SEC_EN_ARENA].count];
+            let mut tbl = [0u32; 27];
+            let mut prev = 0usize;
+            for (i, slot) in tbl.iter_mut().enumerate() {
+                let target = b'a' + i as u8;
+                let mut lo = prev;
+                let mut hi = groups.count;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let e_off = groups.off + mid * 16;
+                    let key = bytes_at(arena, u32_at(buf, e_off), u16_at(buf, e_off + 4));
+                    let fb = key.first().copied().unwrap_or(0);
+                    if fb < target {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                *slot = lo as u32;
+                prev = lo;
+            }
+            tbl
+        };
+
+        let abbrev_1b = {
+            let groups = secs[SEC_ABBREV];
+            let mut tbl = [0u32; 27];
+            let mut prev = 0usize;
+            for (i, slot) in tbl.iter_mut().enumerate() {
+                let target = b'a' + i as u8;
+                let mut lo = prev;
+                let mut hi = groups.count;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let a_off = groups.off + mid * 16;
+                    let fb = if buf[a_off + 3] > 0 { buf[a_off] } else { 0 };
+                    if fb < target {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                *slot = lo as u32;
+                prev = lo;
+            }
+            tbl
+        };
+
+        let mut hk_var_table = [(0u32, 0u32); HK_VAR_TABLE_SIZE];
+        let mut hk_var_min = u32::MAX;
+        let mut hk_var_max = 0u32;
+        let var_sec = secs[SEC_HK_VARIANTS];
+        for i in 0..var_sec.count {
+            let o = var_sec.off + i * 8;
+            let src = u32_at(buf, o);
+            let dst = u32_at(buf, o + 4);
+            if src == 0 {
+                continue;
+            }
+            if src < hk_var_min {
+                hk_var_min = src;
+            }
+            if src > hk_var_max {
+                hk_var_max = src;
+            }
+            let mut idx = (src.wrapping_mul(0x9E37_79B1) as usize) & (HK_VAR_TABLE_SIZE - 1);
+            loop {
+                if hk_var_table[idx].0 == 0 || hk_var_table[idx].0 == src {
+                    hk_var_table[idx] = (src, dst);
+                    break;
+                }
+                idx = (idx + 1) & (HK_VAR_TABLE_SIZE - 1);
+            }
+        }
+
+        let code_2b = std::array::from_fn(|_| OnceLock::new());
+        Ok(Self {
+            backing,
+            secs,
+            code_1b,
+            code_2b,
+            en_1b,
+            syl_1b,
+            abbrev_1b,
+            hk_var_table,
+            hk_var_min,
+            hk_var_max,
+        })
+    }
+
+    #[inline]
+    fn code_search_bounds(&self, tb: &[u8]) -> (usize, usize) {
+        let total = self.secs[SEC_CODE_GROUPS].count;
+        let Some(&b0) = tb.first() else {
+            return (0, total);
+        };
+        if !b0.is_ascii_lowercase() {
+            return (0, total);
+        }
+        let i0 = (b0 - b'a') as usize;
+        let lo0 = self.code_1b[i0] as usize;
+        let hi0 = self.code_1b[i0 + 1] as usize;
+        if lo0 >= hi0 || tb.len() < 2 {
+            return (lo0, hi0);
+        }
+        let sub = self.code_2b[i0].get_or_init(|| {
+            let b = self.bytes();
+            let g_base = self.secs[SEC_CODE_GROUPS].off;
+            let arena = self.sec_bytes(SEC_CODE_ARENA);
+            let mut tbl = Box::new([0u32; 29]);
+            tbl[0] = lo0 as u32;
+            tbl[28] = hi0 as u32;
+            let mut prev = lo0;
+            for r in 1..28usize {
+                let mut lo = prev;
+                let mut hi = hi0;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let g_off = g_base + mid * 12;
+                    let key = bytes_at(arena, u32_at(b, g_off), u16_at(b, g_off + 4));
+                    if second_byte_rank(key) < r {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                tbl[r] = lo as u32;
+                prev = lo;
+            }
+            tbl
+        });
+        let r = second_byte_rank(tb);
+        (sub[r] as usize, sub[r + 1] as usize)
     }
 
     #[inline]
@@ -500,10 +706,15 @@ impl CompiledBundle {
     }
 
     #[inline]
-    fn group_code_at(&self, idx: usize) -> &str {
+    fn group_code_bytes_at(&self, idx: usize) -> &[u8] {
         let b = self.bytes();
         let off = self.secs[SEC_CODE_GROUPS].off + idx * 12;
-        str_at(self.sec_bytes(SEC_CODE_ARENA), u32_at(b, off), u16_at(b, off + 4))
+        bytes_at(self.sec_bytes(SEC_CODE_ARENA), u32_at(b, off), u16_at(b, off + 4))
+    }
+
+    #[inline]
+    pub fn group_code_str(&self, idx: usize) -> &str {
+        std::str::from_utf8(self.group_code_bytes_at(idx)).unwrap_or("")
     }
 
     #[inline]
@@ -529,15 +740,18 @@ impl CompiledBundle {
     /// Zero-alloc range of phrases matching exact canonical untoned `code` (sorted by `weight DESC`).
     #[inline]
     pub fn exact_phrase_range(&self, code: &str) -> Range<usize> {
-        match binary_search_group(
+        let (lo, hi) = self.code_search_bounds(code.as_bytes());
+        match binary_search_group_range(
             self.bytes(),
             self.secs[SEC_CODE_GROUPS],
             self.sec_bytes(SEC_CODE_ARENA),
             code,
+            lo,
+            hi,
         ) {
-            Some((start, count)) => {
-                let end = (start + count).min(self.secs[SEC_PHRASES].count);
-                start..end
+            Some(r) => {
+                let end = r.end.min(self.secs[SEC_PHRASES].count);
+                r.start..end
             }
             None => 0..0,
         }
@@ -546,98 +760,163 @@ impl CompiledBundle {
     /// Zero-alloc check whether any dictionary code starts with `"{prefix} "`.
     #[inline]
     pub fn has_code_prefix(&self, prefix: &str) -> bool {
-        let count = self.secs[SEC_CODE_GROUPS].count;
-        let mut lo = 0usize;
-        let mut hi = count;
+        let pb = prefix.as_bytes();
+        let (mut lo, mut hi) = if pb.len() == 1 && pb[0].is_ascii_lowercase() {
+            // "{x} " has second byte ' ' (rank 0)
+            let i0 = (pb[0] - b'a') as usize;
+            let lo0 = self.code_1b[i0] as usize;
+            let hi0 = self.code_1b[i0 + 1] as usize;
+            if let Some(sub) = self.code_2b[i0].get() {
+                (sub[0] as usize, sub[1] as usize)
+            } else {
+                (lo0, hi0)
+            }
+        } else {
+            self.code_search_bounds(pb)
+        };
+        let end_hi = hi;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            if cmp_prefix_space(self.group_code_at(mid), prefix).is_lt() {
+            if cmp_prefix_space_bytes(self.group_code_bytes_at(mid), pb).is_lt() {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        lo < count && starts_with_prefix_space(self.group_code_at(lo), prefix)
+        lo < end_hi && starts_with_prefix_space_bytes(self.group_code_bytes_at(lo), pb)
+    }
+
+    /// Up to `limit` highest-weighted `(group_idx, phrase_idx)` pairs whose code starts with `"{prefix} "`.
+    pub fn prefix_phrase_indices(&self, prefix: &str, limit: usize) -> Vec<(u32, u32)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let pb = prefix.as_bytes();
+        let (mut lo, mut hi) = self.code_search_bounds(pb);
+        let total = self.secs[SEC_CODE_GROUPS].count;
+        let scan_end = hi.min(total);
+        let b = self.bytes();
+        let g_base = self.secs[SEC_CODE_GROUPS].off;
+        let p_base = self.secs[SEC_PHRASES].off;
+        let arena = self.sec_bytes(SEC_CODE_ARENA);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let g_off = g_base + mid * 12;
+            let code_b = bytes_at(arena, u32_at(b, g_off), u16_at(b, g_off + 4));
+            if cmp_prefix_space_bytes(code_b, pb).is_lt() {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut out: Vec<(u32, u32, u32)> = Vec::with_capacity(limit.min(16)); // (group_idx, phrase_idx, weight)
+        for gi in lo..scan_end.min(lo + 512) {
+            let g_off = g_base + gi * 12;
+            let code_b = bytes_at(arena, u32_at(b, g_off), u16_at(b, g_off + 4));
+            if !starts_with_prefix_space_bytes(code_b, pb) {
+                break;
+            }
+            let cnt = u16_at(b, g_off + 6) as usize;
+            let start = u32_at(b, g_off + 8) as usize;
+            for pi in start..(start + cnt).min(start + 2) {
+                let wt = u32_at(b, p_base + pi * 16 + 8);
+                if out.len() == limit && wt <= out[limit - 1].2 {
+                    continue;
+                }
+                let pos = out.partition_point(|x| x.2 >= wt);
+                if pos < limit {
+                    if out.len() == limit {
+                        out.pop();
+                    }
+                    out.insert(pos, (gi as u32, pi as u32, wt));
+                }
+            }
+        }
+        out.into_iter().map(|(gi, pi, _)| (gi, pi)).collect()
     }
 
     /// Up to `limit` highest-weighted phrases whose code starts with `"{prefix} "`.
     pub fn prefix_phrases(&self, prefix: &str, limit: usize) -> Vec<(&str, CompactPhrase)> {
-        let total = self.secs[SEC_CODE_GROUPS].count;
-        let mut lo = 0usize;
-        let mut hi = total;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if cmp_prefix_space(self.group_code_at(mid), prefix).is_lt() {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let b = self.bytes();
-        let g_base = self.secs[SEC_CODE_GROUPS].off;
-        let mut out: Vec<(&str, CompactPhrase)> = Vec::new();
-        for gi in lo..total.min(lo + 512) {
-            let code = self.group_code_at(gi);
-            if !starts_with_prefix_space(code, prefix) {
-                break;
-            }
-            let g_off = g_base + gi * 12;
-            let cnt = u16_at(b, g_off + 6) as usize;
-            let start = u32_at(b, g_off + 8) as usize;
-            for pi in start..(start + cnt).min(start + 2) {
-                out.push((code, self.read_phrase(pi)));
-            }
-        }
-        out.sort_by(|a, b| b.1.weight.cmp(&a.1.weight));
-        out.truncate(limit);
-        out
+        self.prefix_phrase_indices(prefix, limit)
+            .into_iter()
+            .map(|(gi, pi)| (self.group_code_str(gi as usize), self.read_phrase(pi as usize)))
+            .collect()
     }
 
     /// Zero-alloc range of pre-indexed 2–3 char initial-abbreviation phrases.
     #[inline]
     pub fn abbrev_range(&self, abbrev: &str) -> Range<usize> {
+        let ab = abbrev.as_bytes();
         let total = self.secs[SEC_ABBREV].count;
-        let mut lo = 0usize;
-        let mut hi = total;
+        let (mut lo, mut hi) = if let Some(&b0) = ab.first() {
+            if b0.is_ascii_lowercase() {
+                let i0 = (b0 - b'a') as usize;
+                (self.abbrev_1b[i0] as usize, self.abbrev_1b[i0 + 1] as usize)
+            } else {
+                (0, total)
+            }
+        } else {
+            return 0..0;
+        };
+        let bound_hi = hi;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let a = self.read_abbrev(mid);
-            if a.abbrev_str() < abbrev {
+            let len = (a.abbrev_len as usize).min(3);
+            if &a.abbrev[..len] < ab {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
         let mut end = lo;
-        while end < total {
+        while end < bound_hi {
             let a = self.read_abbrev(end);
-            if a.abbrev_str() != abbrev {
+            let len = (a.abbrev_len as usize).min(3);
+            if &a.abbrev[..len] != ab {
                 break;
             }
             end += 1;
         }
         lo..end
+    }
+
+    #[inline]
+    fn en_search_bounds(&self, kb: &[u8]) -> (usize, usize) {
+        let total = self.secs[SEC_ENGLISH].count;
+        if let Some(&b0) = kb.first() {
+            if b0.is_ascii_lowercase() {
+                let i0 = (b0 - b'a') as usize;
+                return (self.en_1b[i0] as usize, self.en_1b[i0 + 1] as usize);
+            }
+        }
+        (0, total)
+    }
+
+    #[inline]
+    fn en_key_bytes(&self, e: &CompactEnglish) -> &[u8] {
+        bytes_at(self.sec_bytes(SEC_EN_ARENA), e.key_off, e.key_len)
     }
 
     /// Zero-alloc range of English entries matching exact lowercased key.
     #[inline]
     pub fn exact_english_range(&self, key_lower: &str) -> Range<usize> {
-        let total = self.secs[SEC_ENGLISH].count;
-        let mut lo = 0usize;
-        let mut hi = total;
+        let kb = key_lower.as_bytes();
+        let (mut lo, mut hi) = self.en_search_bounds(kb);
+        let bound_hi = hi;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let e = self.read_english(mid);
-            if self.en_key(&e) < key_lower {
+            if self.en_key_bytes(&e) < kb {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
         let mut end = lo;
-        while end < total {
+        while end < bound_hi {
             let e = self.read_english(end);
-            if self.en_key(&e) != key_lower {
+            if self.en_key_bytes(&e) != kb {
                 break;
             }
             end += 1;
@@ -645,52 +924,131 @@ impl CompiledBundle {
         lo..end
     }
 
-    /// Top `limit` English prefix completions whose `key_lower` strictly starts with `prefix`.
-    pub fn prefix_english(&self, prefix: &str, limit: usize) -> Vec<CompactEnglish> {
-        let total = self.secs[SEC_ENGLISH].count;
-        let mut lo = 0usize;
-        let mut hi = total;
+    /// Combined single-binary-search exact range + bounded top-`completion_limit` prefix completions.
+    pub fn english_lookup_both(
+        &self,
+        key_lower: &str,
+        completion_limit: usize,
+    ) -> (Range<usize>, Vec<CompactEnglish>) {
+        let kb = key_lower.as_bytes();
+        let (mut lo, mut hi) = self.en_search_bounds(kb);
+        let bound_hi = hi;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let e = self.read_english(mid);
-            if self.en_key(&e) < prefix {
+            if self.en_key_bytes(&e) < kb {
                 lo = mid + 1;
             } else {
                 hi = mid;
             }
         }
-        let mut out = Vec::new();
-        for ei in lo..total.min(lo + 2000) {
-            let e = self.read_english(ei);
-            let k = self.en_key(&e);
-            if !k.starts_with(prefix) {
+        let mut end = lo;
+        while end < bound_hi {
+            let e = self.read_english(end);
+            if self.en_key_bytes(&e) != kb {
                 break;
             }
-            if k != prefix {
-                out.push(e);
+            end += 1;
+        }
+        let exact = lo..end;
+        if completion_limit == 0 {
+            return (exact, Vec::new());
+        }
+        let out = self.collect_prefix_english(kb, end, bound_hi, completion_limit);
+        (exact, out)
+    }
+
+    fn collect_prefix_english(
+        &self,
+        pb: &[u8],
+        start: usize,
+        bound_hi: usize,
+        limit: usize,
+    ) -> Vec<CompactEnglish> {
+        let total = self.secs[SEC_ENGLISH].count;
+        let scan_end = bound_hi.min(total).min(start + 2000);
+        let mut out: Vec<CompactEnglish> = Vec::with_capacity(limit.min(16));
+        for ei in start..scan_end {
+            let e = self.read_english(ei);
+            let k = self.en_key_bytes(&e);
+            if !k.starts_with(pb) {
+                break;
+            }
+            if k == pb {
+                continue;
+            }
+            // Skip single-letter ASCII entries before capping
+            if e.text_len == 1 {
+                let tb = bytes_at(self.sec_bytes(SEC_EN_ARENA), e.text_off, e.text_len);
+                if tb.first().is_some_and(|b| b.is_ascii_alphabetic()) {
+                    continue;
+                }
+            }
+            if out.len() == limit {
+                let last = &out[limit - 1];
+                if e.weight < last.weight || (e.weight == last.weight && e.text_len >= last.text_len)
+                {
+                    continue;
+                }
+            }
+            let pos = out.partition_point(|x| {
+                x.weight > e.weight || (x.weight == e.weight && x.text_len <= e.text_len)
+            });
+            if pos < limit {
+                if out.len() == limit {
+                    out.pop();
+                }
+                out.insert(pos, e);
             }
         }
-        out.sort_by(|a, b| {
-            b.weight
-                .cmp(&a.weight)
-                .then_with(|| a.text_len.cmp(&b.text_len))
-        });
-        out.truncate(limit);
         out
+    }
+
+    /// Top `limit` English prefix completions whose `key_lower` strictly starts with `prefix`.
+    pub fn prefix_english(&self, prefix: &str, limit: usize) -> Vec<CompactEnglish> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let pb = prefix.as_bytes();
+        let (mut lo, mut hi) = self.en_search_bounds(pb);
+        let bound_hi = hi;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let e = self.read_english(mid);
+            if self.en_key_bytes(&e) < pb {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        self.collect_prefix_english(pb, lo, bound_hi, limit)
     }
 
     /// Zero-alloc lookup into `syllable_map` (`surface` -> slice of `SylTargetRef`).
     #[inline]
     pub fn syllable_targets(&self, surface: &str) -> Range<usize> {
-        match binary_search_group(
+        let sb = surface.as_bytes();
+        let (lo, hi) = if let Some(&b0) = sb.first() {
+            if b0.is_ascii_lowercase() {
+                let i0 = (b0 - b'a') as usize;
+                (self.syl_1b[i0] as usize, self.syl_1b[i0 + 1] as usize)
+            } else {
+                (0, self.secs[SEC_SYL_GROUPS].count)
+            }
+        } else {
+            return 0..0;
+        };
+        match binary_search_group_range(
             self.bytes(),
             self.secs[SEC_SYL_GROUPS],
             self.sec_bytes(SEC_META_ARENA),
             surface,
+            lo,
+            hi,
         ) {
-            Some((start, count)) => {
-                let end = (start + count).min(self.secs[SEC_SYL_TARGETS].count);
-                start..end
+            Some(r) => {
+                let end = r.end.min(self.secs[SEC_SYL_TARGETS].count);
+                r.start..end
             }
             None => 0..0,
         }
@@ -766,19 +1124,53 @@ impl CompiledBundle {
     }
 
     #[inline]
+    pub fn emoji_range(&self, key: &str) -> Option<Range<usize>> {
+        let b = self.bytes();
+        let meta = self.sec_bytes(SEC_META_ARENA);
+        let (start, count) = binary_search_group(b, self.secs[SEC_EMOJI_GROUPS], meta, key)?;
+        let end = (start + count).min(self.secs[SEC_STR_VALS].count);
+        if start < end {
+            Some(start..end)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     pub fn emoji_for(&self, key: &str) -> Option<Vec<&str>> {
-        let direct: Vec<&str> = self.lookup_str_list(SEC_EMOJI_GROUPS, key).collect();
-        if !direct.is_empty() {
-            return Some(direct);
+        if let Some(r) = self.emoji_range(key) {
+            return Some(self.str_val_iter(r).collect());
         }
         if key.bytes().any(|b| b.is_ascii_uppercase()) {
             let lower = key.to_lowercase();
-            let v: Vec<&str> = self.lookup_str_list(SEC_EMOJI_GROUPS, &lower).collect();
-            if !v.is_empty() {
-                return Some(v);
+            if let Some(r) = self.emoji_range(&lower) {
+                return Some(self.str_val_iter(r).collect());
             }
         }
         None
+    }
+
+    #[inline]
+    pub fn str_val_iter(&self, range: Range<usize>) -> impl Iterator<Item = &str> {
+        let b = self.bytes();
+        let meta = self.sec_bytes(SEC_META_ARENA);
+        let v_base = self.secs[SEC_STR_VALS].off;
+        range.map(move |i| {
+            let o = v_base + i * 8;
+            str_at(meta, u32_at(b, o), u16_at(b, o + 4))
+        })
+    }
+
+    #[inline]
+    pub fn hk_predict_range(&self, key: &str) -> Option<Range<usize>> {
+        let (start, count) = binary_search_group(
+            self.bytes(),
+            self.secs[SEC_HK_PRED_GROUPS],
+            self.sec_bytes(SEC_META_ARENA),
+            key,
+        )?;
+        let end = (start + count).min(self.secs[SEC_STR_VALS].count);
+        Some(start..end)
     }
 
     #[inline]
@@ -788,13 +1180,19 @@ impl CompiledBundle {
 
     #[inline]
     pub fn hk_predict_has(&self, key: &str) -> bool {
-        binary_search_group(
+        self.hk_predict_range(key).is_some()
+    }
+
+    #[inline]
+    pub fn bigram_predict_range(&self, key: &str) -> Option<Range<usize>> {
+        let (start, count) = binary_search_group(
             self.bytes(),
-            self.secs[SEC_HK_PRED_GROUPS],
+            self.secs[SEC_BG_PRED_GROUPS],
             self.sec_bytes(SEC_META_ARENA),
             key,
-        )
-        .is_some()
+        )?;
+        let end = (start + count).min(self.secs[SEC_STR_VALS].count);
+        Some(start..end)
     }
 
     #[inline]
@@ -804,13 +1202,7 @@ impl CompiledBundle {
 
     #[inline]
     pub fn bigram_predict_has(&self, key: &str) -> bool {
-        binary_search_group(
-            self.bytes(),
-            self.secs[SEC_BG_PRED_GROUPS],
-            self.sec_bytes(SEC_META_ARENA),
-            key,
-        )
-        .is_some()
+        self.bigram_predict_range(key).is_some()
     }
 
     #[inline]
@@ -830,47 +1222,59 @@ impl CompiledBundle {
 
     #[inline]
     pub fn hk_variant_char(&self, ch: char) -> char {
-        let count = self.secs[SEC_HK_VARIANTS].count;
-        if count == 0 {
+        let target = ch as u32;
+        if target < self.hk_var_min || target > self.hk_var_max {
             return ch;
         }
-        let target = ch as u32;
-        let b = self.bytes();
-        let base = self.secs[SEC_HK_VARIANTS].off;
-        let mut lo = 0usize;
-        let mut hi = count;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let o = base + mid * 8;
-            let src = u32_at(b, o);
-            match src.cmp(&target) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => {
-                    return char::from_u32(u32_at(b, o + 4)).unwrap_or(ch);
-                }
+        let mut idx = (target.wrapping_mul(0x9E37_79B1) as usize) & (HK_VAR_TABLE_SIZE - 1);
+        loop {
+            let (k, v) = self.hk_var_table[idx];
+            if k == 0 {
+                return ch;
             }
+            if k == target {
+                return char::from_u32(v).unwrap_or(ch);
+            }
+            idx = (idx + 1) & (HK_VAR_TABLE_SIZE - 1);
         }
-        ch
     }
 
-    pub fn convert_hk_variants(&self, text: &str) -> String {
-        if self.secs[SEC_HK_VARIANTS].count == 0 {
-            return text.to_string();
+    #[inline]
+    pub fn convert_hk_variants_cow<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.hk_var_min > self.hk_var_max {
+            return Cow::Borrowed(text);
+        }
+        if !text.chars().any(|ch| self.hk_variant_char(ch) != ch) {
+            return Cow::Borrowed(text);
         }
         let mut out = String::with_capacity(text.len());
         for ch in text.chars() {
             out.push(self.hk_variant_char(ch));
         }
-        out
+        Cow::Owned(out)
     }
 
-    pub fn convert_hk_display(&self, text: &str) -> String {
+    #[inline]
+    pub fn convert_hk_display_cow<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if !text
+            .chars()
+            .any(|ch| colloquial_hk_char(self.hk_variant_char(ch)) != ch)
+        {
+            return Cow::Borrowed(text);
+        }
         let mut out = String::with_capacity(text.len());
         for ch in text.chars() {
             out.push(colloquial_hk_char(self.hk_variant_char(ch)));
         }
-        out
+        Cow::Owned(out)
+    }
+
+    pub fn convert_hk_variants(&self, text: &str) -> String {
+        self.convert_hk_variants_cow(text).into_owned()
+    }
+
+    pub fn convert_hk_display(&self, text: &str) -> String {
+        self.convert_hk_display_cow(text).into_owned()
     }
 
     pub fn canonical_toned_syllables_iter(&self) -> impl Iterator<Item = &str> {

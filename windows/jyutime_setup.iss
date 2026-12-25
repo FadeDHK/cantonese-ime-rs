@@ -1,5 +1,5 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "0.4.2"
+  #define MyAppVersion "0.5.0"
 #endif
 
 [Setup]
@@ -27,6 +27,7 @@ CloseApplications=yes
 RestartApplications=no
 
 [Languages]
+Name: "zhtw"; MessagesFile: "ChineseTraditional.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
@@ -40,7 +41,7 @@ Source: "..\windows\deploy_windows.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\JyutIME 設定"; Filename: "{app}\jyutime-settings.exe"; WorkingDir: "{app}"; IconFilename: "{app}\jyutime-settings.exe"
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "JyutIME"; ValueData: """{app}\jyutime-tray.exe"""; Flags: uninsdeletevalue
+Root: HKLM; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "JyutIME"; ValueData: """{app}\jyutime-tray.exe"""; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\jyutime-tray.exe"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent runasoriginaluser
@@ -103,6 +104,8 @@ var
 begin
   if CurStep = ssPostInstall then
   begin
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'JyutIME');
+    RegDeleteValue(HKEY_CURRENT_USER, 'Keyboard Layout\Substitutes', '00000c04');
     Exec(ExpandConstant('{sys}\regsvr32.exe'), '/s "' + ExpandConstant('{app}\jyutime_tsf.dll') + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     UserDir := ExpandConstant('{userappdata}\JyutIME');
     ForceDirectories(UserDir);
@@ -120,6 +123,7 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     StopJyutProcesses();
+    RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'JyutIME');
     Exec(ExpandConstant('{sys}\regsvr32.exe'), '/u /s "' + ExpandConstant('{app}\jyutime_tsf.dll') + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end;
 end;

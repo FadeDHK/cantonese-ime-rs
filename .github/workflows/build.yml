@@ -16,6 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Run Rust workspace tests
         run: cargo test --workspace --release
 
@@ -24,11 +25,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Build Windows TSF COM DLL & apps
         env:
           JYUTIME_GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
           JYUTIME_GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
         run: cargo build --release -p ime-win -p ime-win-settings -p ime-win-tray
+      - name: Run Windows crate tests
+        run: cargo test --release -p ime-win -p ime-win-settings -p ime-win-tray
       - name: Package Windows bundle
         shell: pwsh
         run: |

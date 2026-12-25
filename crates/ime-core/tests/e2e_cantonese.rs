@@ -455,7 +455,7 @@ fn would_consume_key_matches_processor() {
     assert!(eng.would_consume_key(&KeyEvent::char(',')));
     assert!(!eng.would_consume_key(&KeyEvent {
         code: KeyCode::Char('c'),
-        modifiers: Modifiers {
+        modifiers: ime_core::Modifiers {
             ctrl: true,
             ..Modifiers::default()
         },
@@ -716,7 +716,7 @@ fn forget_personal_prediction_shift_tab_url_and_prefs_sync() {
     assert_eq!(eng.state().highlighted_index, 1);
     eng.process_key(KeyEvent {
         code: KeyCode::Tab,
-        modifiers: Modifiers {
+        modifiers: ime_core::Modifiers {
             shift: true,
             ..Modifiers::default()
         },
@@ -734,7 +734,7 @@ fn forget_personal_prediction_shift_tab_url_and_prefs_sync() {
     assert!(eng.userdb.boost("m goi", "唔該", 20_000) > 0);
     let ctrl_bs = KeyEvent {
         code: KeyCode::BackSpace,
-        modifiers: Modifiers {
+        modifiers: ime_core::Modifiers {
             ctrl: true,
             ..Modifiers::default()
         },
@@ -788,12 +788,16 @@ fn forget_personal_prediction_shift_tab_url_and_prefs_sync() {
     assert_eq!(parsed.candidate_layout, "horizontal");
     assert_eq!(parsed.font_size, 16);
 
-    let mut local = Config::default();
-    local.updated_at = 10;
-    let mut remote_cfg = Config::default();
-    remote_cfg.candidate_layout = "vertical".to_string();
-    remote_cfg.font_size = 20;
-    remote_cfg.updated_at = 50;
+    let mut local = Config {
+        updated_at: 10,
+        ..Config::default()
+    };
+    let remote_cfg = Config {
+        candidate_layout: "vertical".to_string(),
+        font_size: 20,
+        updated_at: 50,
+        ..Config::default()
+    };
     assert!(local.apply_synced_prefs(&remote_cfg.to_synced_prefs()));
     assert_eq!(local.candidate_layout, "vertical");
     assert_eq!(local.font_size, 20);
@@ -1085,10 +1089,81 @@ fn ui_direct_selection_calc_url_and_shift_disabled() {
     // Shift tap does NOT toggle ascii_mode when shift_switch is disabled
     let dat = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/jyutime.dat");
     let bundle = Arc::new(CompiledBundle::load_from_file(&dat).unwrap());
-    let mut cfg = Config::default();
-    cfg.shift_switch = false;
+    let cfg = Config {
+        shift_switch: false,
+        ..Default::default()
+    };
     let mut eng2 = Engine::new(bundle, cfg, UserDb::in_memory());
     assert!(!eng2.shift_switch_enabled());
     let r_shift = eng2.handle_shift_tap();
     assert!(!r_shift.state.ascii_mode);
+}
+
+#[test]
+fn v050_punct_simplified_jyutping_hint_and_seungheui() {
+    let mut eng = load_engine();
+
+    // 1. Book-title marks `《》` and tilde `～`
+    assert_eq!(eng.process_key(KeyEvent::char('<')).commit_text.as_deref(), Some("《"));
+    assert_eq!(eng.process_key(KeyEvent::char('>')).commit_text.as_deref(), Some("》"));
+    assert_eq!(eng.process_key(KeyEvent::char('~')).commit_text.as_deref(), Some("～"));
+
+    // 2. Ctrl+. toggles full-width / half-width Chinese punctuation
+    let ctrl_dot = KeyEvent {
+        code: KeyCode::Char('.'),
+        modifiers: ime_core::Modifiers { ctrl: true, ..Default::default() },
+    };
+    assert!(eng.would_consume_key(&ctrl_dot));
+    let t1 = eng.process_key(ctrl_dot);
+    assert!(t1.handled && !t1.state.full_width_punct);
+    assert!(!eng.would_consume_key(&KeyEvent::char(',')));
+    assert!(!eng.process_key(KeyEvent::char(',')).handled);
+    let t2 = eng.process_key(KeyEvent {
+        code: KeyCode::Char('.'),
+        modifiers: ime_core::Modifiers { ctrl: true, ..Default::default() },
+    });
+    assert!(t2.state.full_width_punct);
+    assert_eq!(eng.process_key(KeyEvent::char(',')).commit_text.as_deref(), Some("，"));
+
+    // 3. Ctrl+Shift+F toggles Simplified Chinese while keeping UserDB keys Traditional
+    let ctrl_shift_f = KeyEvent {
+        code: KeyCode::Char('f'),
+        modifiers: ime_core::Modifiers { ctrl: true, shift: true, ..Default::default() },
+    };
+    assert!(eng.would_consume_key(&ctrl_shift_f));
+    let s1 = eng.process_key(ctrl_shift_f);
+    assert!(s1.handled && s1.state.simplified_chinese);
+    let cands_s = type_str(&mut eng, "mgoi");
+    assert_eq!(cands_s.first().map(|s| s.as_str()), Some("唔该"), "mgoi simplified -> {cands_s:?}");
+    let commit_s = eng.select_page_candidate(0);
+    assert_eq!(commit_s.commit_text.as_deref(), Some("唔该"));
+    assert!(eng.userdb.entries.contains_key("m goi\t唔該"));
+    let s2 = eng.process_key(KeyEvent {
+        code: KeyCode::Char('f'),
+        modifiers: ime_core::Modifiers { ctrl: true, shift: true, ..Default::default() },
+    });
+    assert!(!s2.state.simplified_chinese);
+
+    // 4. Optional Jyutping reading hint comment
+    eng.toggle_option("show_jyutping_hint");
+    let _ = type_str(&mut eng, "gam");
+    assert_eq!(
+        eng.state().page_candidates.first().map(|c| c.comment.as_str()),
+        Some("gam")
+    );
+    eng.toggle_option("show_jyutping_hint");
+
+    // 5. `seungheui`/`seungheoi` surface `想去`, and `seungtai` surfaces `想睇`
+    for code in ["seungheui", "seungheoi"] {
+        let cands = type_str(&mut eng, code);
+        assert!(
+            cands.iter().take(3).any(|c| c == "想去"),
+            "{code} top 3 should include 想去: {cands:?}"
+        );
+    }
+    let tai = type_str(&mut eng, "seungtai");
+    assert!(
+        tai.iter().take(3).any(|c| c == "想睇"),
+        "seungtai top 3 should include 想睇: {tai:?}"
+    );
 }

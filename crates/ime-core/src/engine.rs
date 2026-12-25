@@ -6,11 +6,13 @@ use crate::dict::{has_cjk, is_emoji_or_symbol_only, CompiledBundle};
 use crate::english::lookup_english;
 use crate::gdrive::{self, GDriveStatus, SyncSummary};
 use crate::predict::predict_next_with_userdb;
-use crate::segmenter::{lookup_cantonese, CantMatchKind};
+use crate::segmenter::{lookup_cantonese_cached, CantMatchKind, FxHashSet, SegmenterCache};
 use crate::shortcuts::{is_calc_input, lookup_shortcuts, ShortcutPriority};
 use crate::userdb::UserDb;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -93,8 +95,30 @@ pub struct CompositionState {
     pub emoji_enabled: bool,
     pub prediction_enabled: bool,
     pub hk_variants_enabled: bool,
+    #[serde(default = "default_true_state")]
+    pub full_width_punct: bool,
+    #[serde(default)]
+    pub simplified_chinese: bool,
+    #[serde(default)]
+    pub show_jyutping_hint: bool,
+    #[serde(default)]
+    pub win_backdrop_acrylic: bool,
     pub candidate_layout: String,
+    #[serde(default = "default_candidate_theme_state")]
+    pub candidate_theme: String,
+    #[serde(default = "default_candidate_density_state")]
+    pub candidate_density: String,
     pub font_size: u16,
+}
+
+fn default_true_state() -> bool {
+    true
+}
+fn default_candidate_theme_state() -> String {
+    "system".to_string()
+}
+fn default_candidate_density_state() -> String {
+    "comfortable".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,9 +139,9 @@ struct InternalCand {
     text: String,
     comment: String,
     /// UserDB key code (empty for non-learnable items like emoji/calc/date/predict).
-    learn_code: String,
+    learn_code: Arc<str>,
     /// Display preedit for the inline composing area.
-    preedit: String,
+    preedit: Arc<str>,
     /// Input bytes consumed when committed (used for partial-prefix commits).
     consumed_len: usize,
     is_english: bool,
@@ -125,17 +149,35 @@ struct InternalCand {
     is_prediction: bool,
 }
 
+const SELF_HEAL_WINDOW_SECS: i64 = 30;
+const AUTO_PHRASE_MAX_CHARS: usize = 12;
+
+#[derive(Debug, Clone)]
+struct LastLearnedCommit {
+    raw_input: String,
+    learn_code: String,
+    text: String,
+    prev_commit: String,
+    at_epoch: i64,
+    backspaced: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct AppSession {
     ascii_mode: bool,
     space_armed_at: Option<i64>,
     punct_armed_at: Option<i64>,
+    last_idle_digit_at: Option<i64>,
     last_commit: String,
     last_commit_is_pred: bool,
     last_commit_is_punct: bool,
     pred_iters: usize,
     quote_double_open: bool,
     quote_single_open: bool,
+    partial_chain_code: String,
+    partial_chain_text: String,
+    partial_chain_count: usize,
+    last_learned: Option<LastLearnedCommit>,
 }
 
 pub struct Engine {
@@ -151,6 +193,7 @@ pub struct Engine {
     candidates: Vec<InternalCand>,
     highlighted: usize,
     is_prediction_menu: bool,
+    seg_cache: SegmenterCache,
     /// Override clock for deterministic TTL testing (`None` uses real system time).
     clock_override: Option<i64>,
 }
@@ -170,6 +213,7 @@ impl Engine {
             candidates: Vec::new(),
             highlighted: 0,
             is_prediction_menu: false,
+            seg_cache: SegmenterCache::new(),
             clock_override: None,
         };
         eng.apps.insert("default".to_string(), AppSession::default());
@@ -214,6 +258,24 @@ impl Engine {
         let s = self.session_mut();
         s.space_armed_at = None;
         s.punct_armed_at = None;
+        s.last_idle_digit_at = None;
+    }
+
+    fn clear_partial_chain(&mut self) {
+        let s = self.session_mut();
+        s.partial_chain_code.clear();
+        s.partial_chain_text.clear();
+        s.partial_chain_count = 0;
+    }
+
+    fn mark_last_learned_backspaced(&mut self, now: i64) {
+        if let Some(ref mut ll) = self.session_mut().last_learned {
+            if (now - ll.at_epoch) <= SELF_HEAL_WINDOW_SECS {
+                ll.backspaced = true;
+            } else {
+                self.session_mut().last_learned = None;
+            }
+        }
     }
 
     /// Switch active client app (macOS Bundle ID or Windows exe name), applying `app_options`.
@@ -259,6 +321,10 @@ impl Engine {
 
     pub fn shift_switch_enabled(&self) -> bool {
         self.config.shift_switch
+    }
+
+    pub fn caps_lock_switch_enabled(&self) -> bool {
+        self.config.caps_lock_switch
     }
 
     /// Directly commit the candidate at `page_index` on the current page without synthetic key events.
@@ -329,6 +395,7 @@ impl Engine {
             if path.is_file() {
                 let disk = UserDb::load_or_create(path);
                 self.userdb.merge_from_disk_snapshot(&disk);
+                self.seg_cache.invalidate_viterbi();
             }
         }
     }
@@ -336,6 +403,7 @@ impl Engine {
     /// Hot-swap the compiled dictionary bundle (`jyutime.dat`) live while keeping `userdb`.
     pub fn reload_dictionary(&mut self, bundle: Arc<CompiledBundle>) {
         self.bundle = bundle;
+        self.seg_cache.clear_all();
         if !self.input.is_empty() {
             self.refresh_candidates();
         }
@@ -369,6 +437,8 @@ impl Engine {
         self.candidates.clear();
         self.highlighted = 0;
         self.is_prediction_menu = false;
+        self.seg_cache.clear_incremental();
+        self.clear_partial_chain();
     }
 
     pub fn reset(&mut self) -> ActionResponse {
@@ -425,6 +495,18 @@ impl Engine {
                 if !self.input.is_empty() {
                     self.refresh_candidates();
                 }
+            }
+            "full_width_punct" => {
+                self.config.full_width_punct = !self.config.full_width_punct;
+            }
+            "simplified_chinese" => {
+                self.config.simplified_chinese = !self.config.simplified_chinese;
+            }
+            "show_jyutping_hint" => {
+                self.config.show_jyutping_hint = !self.config.show_jyutping_hint;
+            }
+            "caps_lock_switch" => {
+                self.config.caps_lock_switch = !self.config.caps_lock_switch;
             }
             "ascii_mode" => {
                 let next = !self.session().ascii_mode;
@@ -483,6 +565,7 @@ impl Engine {
                 }
             }
         }
+        self.seg_cache.invalidate_viterbi();
         if !self.input.is_empty() {
             self.refresh_candidates();
         }
@@ -497,6 +580,7 @@ impl Engine {
     /// Clear all learned phrase frequencies and personal bigrams immediately.
     pub fn clear_userdb(&mut self) {
         self.userdb.clear_all();
+        self.seg_cache.invalidate_viterbi();
         if !self.input.is_empty() {
             self.refresh_candidates();
         }
@@ -520,19 +604,39 @@ impl Engine {
         let total_pages = if self.candidates.is_empty() {
             0
         } else {
-            (self.candidates.len() + page_size - 1) / page_size
+            self.candidates.len().div_ceil(page_size)
         };
         let page_no = self.highlighted / page_size;
         let start = page_no * page_size;
         let end = (start + page_size).min(self.candidates.len());
+        let simplified = self.config.simplified_chinese;
+        let show_jp = self.config.show_jyutping_hint;
         let page_candidates = self.candidates[start..end]
             .iter()
             .enumerate()
-            .map(|(idx, c)| CandidateItem {
-                label: (idx + 1).to_string(),
-                text: c.text.clone(),
-                comment: c.comment.clone(),
-                is_emoji: c.is_emoji,
+            .map(|(idx, c)| {
+                let text = if simplified && !c.is_english && !c.is_emoji && has_cjk(&c.text) {
+                    fast2s::convert(&c.text)
+                } else {
+                    c.text.clone()
+                };
+                let comment = if c.comment.is_empty()
+                    && show_jp
+                    && !c.is_english
+                    && !c.is_emoji
+                    && !c.is_prediction
+                    && !c.learn_code.is_empty()
+                {
+                    c.learn_code.to_string()
+                } else {
+                    c.comment.clone()
+                };
+                CandidateItem {
+                    label: (idx + 1).to_string(),
+                    text,
+                    comment,
+                    is_emoji: c.is_emoji,
+                }
             })
             .collect();
 
@@ -542,7 +646,7 @@ impl Engine {
             let raw_core = self.input.chars().filter(|&c| c != ' ' && c != '\'').count();
             let pre_core = first.preedit.chars().filter(|&c| c != ' ' && c != '\'').count();
             if !first.preedit.is_empty() && !self.is_prediction_menu && pre_core == raw_core {
-                first.preedit.clone()
+                first.preedit.to_string()
             } else {
                 self.input.clone()
             }
@@ -570,7 +674,15 @@ impl Engine {
             emoji_enabled: self.config.emoji_enabled,
             prediction_enabled: self.config.prediction_enabled,
             hk_variants_enabled: self.config.hk_variants_enabled,
+            full_width_punct: self.config.full_width_punct,
+            simplified_chinese: self.config.simplified_chinese,
+            show_jyutping_hint: self.config.show_jyutping_hint,
+            win_backdrop_acrylic: self.config.win_backdrop_acrylic,
             candidate_layout: self.config.candidate_layout.clone(),
+            candidate_theme: crate::config::normalize_candidate_theme(&self.config.candidate_theme),
+            candidate_density: crate::config::normalize_candidate_density(
+                &self.config.candidate_density,
+            ),
             font_size: self.config.font_size.clamp(13, 24),
         }
     }
@@ -586,6 +698,24 @@ impl Engine {
     /// Pure read-only predicate mirroring `process_key_inner`'s `handled` result.
     /// Used by Windows TSF `OnTestKeyDown` so non-consumed keys pass through in 1 press.
     pub fn would_consume_key(&self, ev: &KeyEvent) -> bool {
+        // Ctrl+. toggles full-width / half-width Chinese punctuation
+        if ev.modifiers.ctrl
+            && !ev.modifiers.alt
+            && !ev.modifiers.super_key
+            && !ev.modifiers.shift
+            && matches!(ev.code, KeyCode::Char('.'))
+        {
+            return true;
+        }
+        // Ctrl+Shift+F toggles Traditional (HK) / Simplified Chinese output
+        if ev.modifiers.ctrl
+            && ev.modifiers.shift
+            && !ev.modifiers.alt
+            && !ev.modifiers.super_key
+            && matches!(ev.code, KeyCode::Char('f' | 'F'))
+        {
+            return true;
+        }
         // Ctrl+BackSpace / Ctrl+Delete forgets highlighted learned word while composing
         if ev.modifiers.ctrl
             && !ev.modifiers.alt
@@ -604,7 +734,13 @@ impl Engine {
 
         let now = self.now();
         let ttl = self.config.auto_space_ttl_secs;
+        let full_punct = self.config.full_width_punct;
         let idle_consumes_char = |c: char| -> bool {
+            if is_numeric_punct_key(c)
+                && Self::is_armed(self.session().last_idle_digit_at, now, ttl)
+            {
+                return true;
+            }
             if is_smart_punct_key(c) && Self::is_armed(self.session().punct_armed_at, now, ttl) {
                 let last = self.session().last_commit.trim_end();
                 if last
@@ -615,7 +751,7 @@ impl Engine {
                     return true;
                 }
             }
-            is_composition_start(c) || is_chinese_punct_key(c)
+            is_composition_start(c) || (full_punct && is_chinese_punct_key(c))
         };
 
         if self.is_prediction_menu && self.input.is_empty() {
@@ -674,6 +810,42 @@ impl Engine {
         let now = self.now();
         let ttl = self.config.auto_space_ttl_secs;
 
+        // Ctrl+. toggles full-width / half-width Chinese punctuation
+        if ev.modifiers.ctrl
+            && !ev.modifiers.alt
+            && !ev.modifiers.super_key
+            && !ev.modifiers.shift
+            && matches!(ev.code, KeyCode::Char('.'))
+        {
+            self.config.full_width_punct = !self.config.full_width_punct;
+            self.config.updated_at = now;
+            if let Some(dir) = &self.user_dir {
+                let _ = self.config.save_to(&dir.join("config.json"));
+            }
+            return EngineAction {
+                handled: true,
+                commit_text: None,
+            };
+        }
+
+        // Ctrl+Shift+F toggles Traditional (HK) / Simplified Chinese output
+        if ev.modifiers.ctrl
+            && ev.modifiers.shift
+            && !ev.modifiers.alt
+            && !ev.modifiers.super_key
+            && matches!(ev.code, KeyCode::Char('f' | 'F'))
+        {
+            self.config.simplified_chinese = !self.config.simplified_chinese;
+            self.config.updated_at = now;
+            if let Some(dir) = &self.user_dir {
+                let _ = self.config.save_to(&dir.join("config.json"));
+            }
+            return EngineAction {
+                handled: true,
+                commit_text: None,
+            };
+        }
+
         // Ctrl+BackSpace / Ctrl+Delete forgets the highlighted candidate from UserDB while composing
         if ev.modifiers.ctrl
             && !ev.modifiers.alt
@@ -720,8 +892,17 @@ impl Engine {
                         commit_text: None,
                     };
                 }
-                KeyCode::BackSpace
-                | KeyCode::Delete
+                KeyCode::BackSpace => {
+                    self.clear_composition();
+                    self.clear_armed();
+                    self.mark_last_learned_backspaced(now);
+                    self.session_mut().pred_iters = 0;
+                    return EngineAction {
+                        handled: false, // pass straight through in ONE press!
+                        commit_text: None,
+                    };
+                }
+                KeyCode::Delete
                 | KeyCode::Return
                 | KeyCode::Tab
                 | KeyCode::Home
@@ -730,6 +911,7 @@ impl Engine {
                 | KeyCode::End => {
                     self.clear_composition();
                     self.clear_armed();
+                    self.session_mut().last_learned = None;
                     self.session_mut().pred_iters = 0;
                     return EngineAction {
                         handled: false, // pass straight through in ONE press!
@@ -804,9 +986,16 @@ impl Engine {
         // --- Idle (not composing) ---
         if self.input.is_empty() {
             match ev.code {
+                KeyCode::BackSpace => {
+                    self.clear_armed();
+                    self.mark_last_learned_backspaced(now);
+                    return EngineAction {
+                        handled: false,
+                        commit_text: None,
+                    };
+                }
                 KeyCode::Space
                 | KeyCode::Return
-                | KeyCode::BackSpace
                 | KeyCode::Delete
                 | KeyCode::Escape
                 | KeyCode::Tab
@@ -819,12 +1008,25 @@ impl Engine {
                 | KeyCode::Home
                 | KeyCode::End => {
                     self.clear_armed();
+                    self.session_mut().last_learned = None;
                     return EngineAction {
                         handled: false,
                         commit_text: None,
                     };
                 }
                 KeyCode::Char(c) => {
+                    // Smart ASCII numeric punctuation (`3.14`, `12:30`, `1,000`) right after a digit
+                    if is_numeric_punct_key(c)
+                        && Self::is_armed(self.session().last_idle_digit_at, now, ttl)
+                    {
+                        self.clear_armed();
+                        let out = c.to_string();
+                        self.record_non_learn_commit(&out, true, false);
+                        return EngineAction {
+                            handled: true,
+                            commit_text: Some(out),
+                        };
+                    }
                     // Smart half-width punctuation right after a fresh English commit
                     if is_smart_punct_key(c) && Self::is_armed(self.session().punct_armed_at, now, ttl)
                     {
@@ -840,6 +1042,7 @@ impl Engine {
                         }
                     }
                     if is_composition_start(c) {
+                        self.session_mut().last_idle_digit_at = None;
                         self.input.push(c);
                         self.cursor = self.input.len();
                         self.refresh_candidates();
@@ -858,6 +1061,10 @@ impl Engine {
                         };
                     }
                     self.clear_armed();
+                    if c.is_ascii_digit() {
+                        self.session_mut().last_idle_digit_at = Some(now);
+                        self.session_mut().last_commit_is_punct = false;
+                    }
                     return EngineAction {
                         handled: false,
                         commit_text: None,
@@ -1152,10 +1359,11 @@ impl Engine {
         if !cand.learn_code.is_empty() {
             changed |= self.userdb.forget(&cand.learn_code, &cand.text);
         }
-        if raw_lower.len() <= 3 && raw_lower != cand.learn_code {
+        if raw_lower.len() <= 3 && raw_lower != cand.learn_code.as_ref() {
             changed |= self.userdb.forget(&raw_lower, &cand.text);
         }
         if changed {
+            self.seg_cache.invalidate_viterbi();
             self.refresh_candidates();
         }
     }
@@ -1187,21 +1395,69 @@ impl Engine {
         let now = self.now();
         let was_pred = cand.is_prediction;
         let out_text = cand.text.clone();
+        let commit_out = if self.config.simplified_chinese
+            && !cand.is_english
+            && !cand.is_emoji
+            && has_cjk(&out_text)
+        {
+            fast2s::convert(&out_text)
+        } else {
+            out_text.clone()
+        };
         let consumed = cand.consumed_len;
         let is_partial = !was_pred
             && consumed > 0
             && consumed < self.input.len()
             && self.input.is_char_boundary(consumed);
         let raw_lower = self.input.to_lowercase();
-        let (prev_commit, prev_is_punct) = {
-            let s = self.session();
-            (s.last_commit.clone(), s.last_commit_is_punct)
+        let (prev_commit, prev_is_punct, prev_learned) = {
+            let s = self.session_mut();
+            (
+                s.last_commit.clone(),
+                s.last_commit_is_punct,
+                s.last_learned.take(),
+            )
         };
 
-        // Learn Cantonese phrases, shorthand picks & personal bigrams in UserDB (debounced flush)
-        if !cand.learn_code.is_empty() && !cand.is_emoji {
+        // Check self-healing correction: user committed A, hit BackSpace, retyped same code, chose B
+        let is_correction = !was_pred
+            && !cand.is_emoji
+            && !cand.learn_code.is_empty()
+            && prev_learned.as_ref().is_some_and(|ll| {
+                ll.backspaced
+                    && (now - ll.at_epoch) <= SELF_HEAL_WINDOW_SECS
+                    && (raw_lower == ll.raw_input || cand.learn_code.as_ref() == ll.learn_code)
+                    && out_text != ll.text
+            });
+
+        if is_correction {
+            if let Some(ll) = prev_learned.as_ref() {
+                self.userdb.demote_soft(&ll.learn_code, &ll.text, now);
+                if ll.raw_input.len() <= 3 && ll.raw_input != ll.learn_code {
+                    self.userdb.demote_soft(&ll.raw_input, &ll.text, now);
+                }
+                if !ll.prev_commit.is_empty() {
+                    self.userdb.demote_bigram_soft(&ll.prev_commit, &ll.text, now);
+                }
+            }
+            self.userdb.record_correction(&cand.learn_code, &out_text, now);
+            if !raw_lower.is_empty()
+                && raw_lower.len() <= 3
+                && raw_lower != cand.learn_code.as_ref()
+                && has_cjk(&out_text)
+            {
+                self.userdb.record_correction(&raw_lower, &out_text, now);
+            }
+            if !prev_is_punct && !prev_commit.is_empty() && has_cjk(&prev_commit) && has_cjk(&out_text)
+            {
+                self.userdb.record_bigram(&prev_commit, &out_text, now);
+            }
+            self.seg_cache.invalidate_viterbi();
+            let _ = self.userdb.maybe_flush(now);
+        } else if !cand.learn_code.is_empty() && !cand.is_emoji {
+            // Learn Cantonese phrases, shorthand picks & personal bigrams in UserDB (debounced flush)
             self.userdb.record(&cand.learn_code, &out_text, now);
-            if !was_pred && raw_lower.len() <= 3 && raw_lower != cand.learn_code && has_cjk(&out_text)
+            if !was_pred && raw_lower.len() <= 3 && raw_lower != cand.learn_code.as_ref() && has_cjk(&out_text)
             {
                 self.userdb.record(&raw_lower, &out_text, now);
             }
@@ -1220,6 +1476,62 @@ impl Engine {
             let _ = self.userdb.maybe_flush(now);
         }
 
+        // Auto-phrase discovery across partial commits in the same composition
+        let learnable_cjk_piece = !was_pred
+            && !cand.is_english
+            && !cand.is_emoji
+            && !cand.learn_code.is_empty()
+            && has_cjk(&out_text);
+        if learnable_cjk_piece {
+            if is_partial {
+                let s = self.session_mut();
+                if !s.partial_chain_code.is_empty() {
+                    s.partial_chain_code.push(' ');
+                }
+                s.partial_chain_code.push_str(&cand.learn_code);
+                s.partial_chain_text.push_str(&out_text);
+                s.partial_chain_count += 1;
+            } else {
+                let combined = {
+                    let s = self.session_mut();
+                    if s.partial_chain_count > 0 {
+                        let code = format!("{} {}", s.partial_chain_code, cand.learn_code);
+                        let text = format!("{}{}", s.partial_chain_text, out_text);
+                        s.partial_chain_code.clear();
+                        s.partial_chain_text.clear();
+                        s.partial_chain_count = 0;
+                        Some((code, text))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((full_code, full_text)) = combined {
+                    let ch_len = full_text.chars().count();
+                    if (2..=AUTO_PHRASE_MAX_CHARS).contains(&ch_len) {
+                        self.userdb.record(&full_code, &full_text, now);
+                        self.seg_cache.invalidate_viterbi();
+                        let _ = self.userdb.maybe_flush(now);
+                    }
+                }
+            }
+        } else {
+            self.clear_partial_chain();
+        }
+
+        // Track last learnable commit for self-healing correction detection
+        let next_last_learned = if !was_pred && !cand.is_emoji && !cand.learn_code.is_empty() {
+            Some(LastLearnedCommit {
+                raw_input: raw_lower,
+                learn_code: cand.learn_code.to_string(),
+                text: out_text.clone(),
+                prev_commit: if !prev_is_punct { prev_commit } else { String::new() },
+                at_epoch: now,
+                backspaced: false,
+            })
+        } else {
+            None
+        };
+
         // Update delayed English auto-space & smart punct flags
         let trimmed = out_text.trim_start();
         let is_en_word = !trimmed.is_empty()
@@ -1232,6 +1544,8 @@ impl Engine {
             s.last_commit = trimmed.to_string();
             s.last_commit_is_pred = was_pred;
             s.last_commit_is_punct = false;
+            s.last_idle_digit_at = None;
+            s.last_learned = next_last_learned;
             if is_en_word {
                 s.space_armed_at = Some(now);
                 s.punct_armed_at = Some(now);
@@ -1263,7 +1577,7 @@ impl Engine {
 
         EngineAction {
             handled: true,
-            commit_text: Some(out_text),
+            commit_text: Some(commit_out),
         }
     }
 
@@ -1301,13 +1615,14 @@ impl Engine {
         }
         self.is_prediction_menu = true;
         self.highlighted = 0;
+        let empty_arc: Arc<str> = Arc::from("");
         self.candidates = preds
             .into_iter()
             .map(|text| InternalCand {
                 text,
                 comment: String::new(),
-                learn_code: String::new(),
-                preedit: String::new(),
+                learn_code: Arc::clone(&empty_arc),
+                preedit: Arc::clone(&empty_arc),
                 consumed_len: 0,
                 is_english: false,
                 is_emoji: false,
@@ -1316,36 +1631,52 @@ impl Engine {
             .collect();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn push_with_emoji(
-        &self,
+        bundle: &CompiledBundle,
+        emoji_enabled: bool,
+        input_len: usize,
         out: &mut Vec<InternalCand>,
-        seen: &mut HashSet<String>,
+        seen: &mut FxHashSet<String>,
         cand: InternalCand,
         real_idx: &mut usize,
         emoji_total: &mut usize,
     ) {
         let idx = *real_idx;
         *real_idx += 1;
-        let emoji_lookup_key = cand.text.trim_start().to_string();
+        let want_emoji = emoji_enabled && idx < 3 && *emoji_total < 3;
+        let emoji_range = if want_emoji {
+            let key = cand.text.trim_start();
+            if key.is_empty() {
+                None
+            } else if let Some(r) = bundle.emoji_range(key) {
+                Some(r)
+            } else if key.bytes().any(|b| b.is_ascii_uppercase()) {
+                let lower = key.to_lowercase();
+                bundle.emoji_range(&lower)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if seen.insert(cand.text.clone()) {
             out.push(cand);
         }
         // Keep page 1 clean: at most 2 emojis for #1, 1 emoji for #2–#3, max 3 total.
-        if !self.config.emoji_enabled || emoji_lookup_key.is_empty() || idx >= 3 || *emoji_total >= 3 {
-            return;
-        }
-        let per_cand_cap = if idx == 0 { 2 } else { 1 };
-        let remaining = 3 - *emoji_total;
-        let take_n = per_cand_cap.min(remaining);
-        if let Some(emojis) = self.bundle.emoji_for(&emoji_lookup_key) {
-            for em in emojis.into_iter().take(take_n) {
+        if let Some(range) = emoji_range {
+            let empty_arc: Arc<str> = Arc::from("");
+            let per_cand_cap = if idx == 0 { 2 } else { 1 };
+            let remaining = 3 - *emoji_total;
+            let take_n = per_cand_cap.min(remaining);
+            for em in bundle.str_val_iter(range).take(take_n) {
                 if seen.insert(em.to_string()) {
                     out.push(InternalCand {
                         text: em.to_string(),
                         comment: String::new(),
-                        learn_code: String::new(),
-                        preedit: String::new(),
-                        consumed_len: self.input.len(),
+                        learn_code: Arc::clone(&empty_arc),
+                        preedit: Arc::clone(&empty_arc),
+                        consumed_len: input_len,
                         is_english: false,
                         is_emoji: true,
                         is_prediction: false,
@@ -1360,20 +1691,31 @@ impl Engine {
         self.is_prediction_menu = false;
         self.highlighted = 0;
         self.candidates.clear();
-        let raw = self.input.clone();
-        if raw.is_empty() {
+        if self.input.is_empty() {
             return;
         }
 
         let now = self.now();
-        let space_armed = Self::is_armed(self.session().space_armed_at, now, self.config.auto_space_ttl_secs);
-        let input_len = raw.len();
+        let space_armed = Self::is_armed(
+            self.session().space_armed_at,
+            now,
+            self.config.auto_space_ttl_secs,
+        );
         let apply_hk = self.config.hk_variants_enabled;
+        let emoji_enabled = self.config.emoji_enabled;
+        let raw_len = self.input.len();
+        let bundle = &self.bundle;
+        let userdb = &self.userdb;
+        let raw: &str = self.input.as_str();
+        let input_len = raw.len();
 
-        let mut out: Vec<InternalCand> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut out: Vec<InternalCand> = Vec::with_capacity(48);
+        let mut seen: FxHashSet<String> =
+            FxHashSet::with_capacity_and_hasher(64, BuildHasherDefault::default());
         let mut real_idx: usize = 0;
         let mut emoji_total: usize = 0;
+        let empty_arc: Arc<str> = Arc::from("");
+        let raw_arc: Arc<str> = Arc::from(raw);
 
         // 1. Bare `=` punctuator
         if raw == "=" {
@@ -1381,9 +1723,9 @@ impl Engine {
                 out.push(InternalCand {
                     text: sym.to_string(),
                     comment: String::new(),
-                    learn_code: String::new(),
-                    preedit: raw.clone(),
-                    consumed_len: raw.len(),
+                    learn_code: Arc::clone(&empty_arc),
+                    preedit: Arc::clone(&raw_arc),
+                    consumed_len: raw_len,
                     is_english: false,
                     is_emoji: false,
                     is_prediction: false,
@@ -1394,14 +1736,14 @@ impl Engine {
         }
 
         // 2. Calculator (`=expr`)
-        if is_calc_input(&raw) {
-            for sc in lookup_shortcuts(&raw) {
+        if is_calc_input(raw) {
+            for sc in lookup_shortcuts(raw) {
                 out.push(InternalCand {
                     text: sc.text,
                     comment: sc.comment,
-                    learn_code: String::new(),
-                    preedit: raw.clone(),
-                    consumed_len: raw.len(),
+                    learn_code: Arc::clone(&empty_arc),
+                    preedit: Arc::clone(&raw_arc),
+                    consumed_len: raw_len,
                     is_english: false,
                     is_emoji: false,
                     is_prediction: false,
@@ -1413,26 +1755,26 @@ impl Engine {
 
         // 3. `/date`, `/time`, and `/symbol` lookup
         if raw.starts_with('/') {
-            for sc in lookup_shortcuts(&raw) {
+            for sc in lookup_shortcuts(raw) {
                 out.push(InternalCand {
                     text: sc.text,
                     comment: sc.comment,
-                    learn_code: String::new(),
-                    preedit: raw.clone(),
-                    consumed_len: raw.len(),
+                    learn_code: Arc::clone(&empty_arc),
+                    preedit: Arc::clone(&raw_arc),
+                    consumed_len: raw_len,
                     is_english: false,
                     is_emoji: false,
                     is_prediction: false,
                 });
             }
-            for sym in self.bundle.symbols_iter(&raw) {
+            for sym in bundle.symbols_iter(raw) {
                 if seen.insert(sym.to_string()) {
                     out.push(InternalCand {
                         text: sym.to_string(),
                         comment: String::new(),
-                        learn_code: String::new(),
-                        preedit: raw.clone(),
-                        consumed_len: raw.len(),
+                        learn_code: Arc::clone(&empty_arc),
+                        preedit: Arc::clone(&raw_arc),
+                        consumed_len: raw_len,
                         is_english: false,
                         is_emoji: is_emoji_or_symbol_only(sym),
                         is_prediction: false,
@@ -1448,14 +1790,14 @@ impl Engine {
             let out_txt = if space_armed && !raw.starts_with(' ') {
                 format!(" {raw}")
             } else {
-                raw.clone()
+                raw.to_string()
             };
             self.candidates.push(InternalCand {
                 text: out_txt,
                 comment: String::new(),
-                learn_code: String::new(),
-                preedit: raw.clone(),
-                consumed_len: raw.len(),
+                learn_code: Arc::clone(&empty_arc),
+                preedit: Arc::clone(&raw_arc),
+                consumed_len: raw_len,
                 is_english: true,
                 is_emoji: false,
                 is_prediction: false,
@@ -1464,44 +1806,51 @@ impl Engine {
         }
 
         // 4. High-priority date/time triggers (`rq`, `ddate`, `sj`, `ttime`)
-        let shortcuts = lookup_shortcuts(&raw);
+        let shortcuts = lookup_shortcuts(raw);
         for sc in &shortcuts {
-            if sc.priority == ShortcutPriority::High {
-                if seen.insert(sc.text.clone()) {
-                    out.push(InternalCand {
-                        text: sc.text.clone(),
-                        comment: sc.comment.clone(),
-                        learn_code: String::new(),
-                        preedit: raw.clone(),
-                        consumed_len: raw.len(),
-                        is_english: false,
-                        is_emoji: false,
-                        is_prediction: false,
-                    });
-                }
+            if sc.priority == ShortcutPriority::High && seen.insert(sc.text.clone()) {
+                out.push(InternalCand {
+                    text: sc.text.clone(),
+                    comment: sc.comment.clone(),
+                    learn_code: Arc::clone(&empty_arc),
+                    preedit: Arc::clone(&raw_arc),
+                    consumed_len: raw_len,
+                    is_english: false,
+                    is_emoji: false,
+                    is_prediction: false,
+                });
             }
         }
 
         // 5. High-priority user custom words + built-in custom phrases (`m`, `tst`, `cwb`, `ssp`, `ft`, `wfh`, `asap`, `dllm`)
-        let raw_lower = raw.to_lowercase();
-        for (txt, _w) in self.custom_words.lookup(&raw_lower) {
+        let has_upper = raw.bytes().any(|b| b.is_ascii_uppercase());
+        let raw_lower_cow: Cow<'_, str> = if has_upper {
+            Cow::Owned(raw.to_lowercase())
+        } else {
+            Cow::Borrowed(raw)
+        };
+        let raw_lower = raw_lower_cow.as_ref();
+        for (txt, _w) in self.custom_words.lookup(raw_lower) {
             let is_en = !has_cjk(txt) && txt.chars().any(|c| c.is_ascii_alphabetic());
             let out_txt = if is_en && space_armed && !txt.starts_with(' ') {
                 format!(" {txt}")
             } else if apply_hk && has_cjk(txt) {
-                self.bundle.convert_hk_display(txt)
+                bundle.convert_hk_display(txt)
             } else {
                 txt.clone()
             };
-            self.push_with_emoji(
+            Self::push_with_emoji(
+                bundle,
+                emoji_enabled,
+                raw_len,
                 &mut out,
                 &mut seen,
                 InternalCand {
                     text: out_txt,
                     comment: String::new(),
-                    learn_code: String::new(),
-                    preedit: raw.clone(),
-                    consumed_len: raw.len(),
+                    learn_code: Arc::clone(&empty_arc),
+                    preedit: Arc::clone(&raw_arc),
+                    consumed_len: raw_len,
                     is_english: is_en,
                     is_emoji: false,
                     is_prediction: false,
@@ -1510,24 +1859,55 @@ impl Engine {
                 &mut emoji_total,
             );
         }
-        for (txt, _w) in self.bundle.custom_phrases_iter(&raw_lower) {
-            let is_en = !has_cjk(txt) && txt.chars().any(|c| c.is_ascii_alphabetic());
-            let out_txt = if is_en && space_armed && !txt.starts_with(' ') {
-                format!(" {txt}")
-            } else if apply_hk && has_cjk(txt) {
-                self.bundle.convert_hk_display(txt)
+        // Promote curated HK proper-cased English acronyms/brands (`OK`, `MTR`, `PayMe`, `WFH`, `FPS`, `PDF`, `WhatsApp`, `GitHub`)
+        // right after user's own custom words so they aren't clobbered by obscure 1-char homophones or expanded custom phrases.
+        if let Some(hk_disp) = crate::english::hk_english_exact_display(raw) {
+            let out_txt = if space_armed && !hk_disp.starts_with(' ') {
+                format!(" {hk_disp}")
             } else {
-                txt.to_string()
+                hk_disp.to_string()
             };
-            self.push_with_emoji(
+            Self::push_with_emoji(
+                bundle,
+                emoji_enabled,
+                raw_len,
                 &mut out,
                 &mut seen,
                 InternalCand {
                     text: out_txt,
                     comment: String::new(),
-                    learn_code: String::new(),
-                    preedit: raw.clone(),
-                    consumed_len: raw.len(),
+                    learn_code: Arc::clone(&empty_arc),
+                    preedit: Arc::clone(&raw_arc),
+                    consumed_len: raw_len,
+                    is_english: true,
+                    is_emoji: false,
+                    is_prediction: false,
+                },
+                &mut real_idx,
+                &mut emoji_total,
+            );
+        }
+        for (txt, _w) in bundle.custom_phrases_iter(raw_lower) {
+            let is_en = !has_cjk(txt) && txt.chars().any(|c| c.is_ascii_alphabetic());
+            let out_txt = if is_en && space_armed && !txt.starts_with(' ') {
+                format!(" {txt}")
+            } else if apply_hk && has_cjk(txt) {
+                bundle.convert_hk_display(txt)
+            } else {
+                txt.to_string()
+            };
+            Self::push_with_emoji(
+                bundle,
+                emoji_enabled,
+                raw_len,
+                &mut out,
+                &mut seen,
+                InternalCand {
+                    text: out_txt,
+                    comment: String::new(),
+                    learn_code: Arc::clone(&empty_arc),
+                    preedit: Arc::clone(&raw_arc),
+                    consumed_len: raw_len,
                     is_english: is_en,
                     is_emoji: false,
                     is_prediction: false,
@@ -1537,8 +1917,7 @@ impl Engine {
             );
         }
 
-        let has_upper = raw.bytes().any(|b| b.is_ascii_uppercase());
-        let (en_exact, en_comp) = lookup_english(&self.bundle, &raw, 6, 8);
+        let (en_exact, en_comp) = lookup_english(bundle, raw, 6, 8);
 
         // Prioritize exact English when user typed uppercase OR just committed an English word within TTL
         let mut en_exact_emitted = false;
@@ -1549,15 +1928,18 @@ impl Engine {
                 } else {
                     em.text.clone()
                 };
-                self.push_with_emoji(
+                Self::push_with_emoji(
+                    bundle,
+                    emoji_enabled,
+                    raw_len,
                     &mut out,
                     &mut seen,
                     InternalCand {
                         text: out_txt,
                         comment: String::new(),
-                        learn_code: String::new(),
-                        preedit: raw.clone(),
-                        consumed_len: raw.len(),
+                        learn_code: Arc::clone(&empty_arc),
+                        preedit: Arc::clone(&raw_arc),
+                        consumed_len: raw_len,
                         is_english: true,
                         is_emoji: false,
                         is_prediction: false,
@@ -1570,16 +1952,26 @@ impl Engine {
         }
 
         // 6. Context-aware Cantonese lookup (split into real vs sentence/completion/fuzzy-ee vs partial)
-        let prev_cjk = {
-            let s = self.session();
-            if !s.last_commit_is_punct && !s.last_commit.is_empty() && has_cjk(&s.last_commit) {
-                Some(s.last_commit.clone())
-            } else {
-                None
-            }
-        };
-        let cant_matches = lookup_cantonese(&self.bundle, &self.userdb, &raw, prev_cjk.as_deref(), now);
-        let mut cn_strong = Vec::new();
+        let prev_cjk: Option<&str> = self
+            .apps
+            .get(&self.current_app)
+            .or_else(|| self.apps.get("default"))
+            .and_then(|s| {
+                if !s.last_commit_is_punct && !s.last_commit.is_empty() && has_cjk(&s.last_commit) {
+                    Some(s.last_commit.as_str())
+                } else {
+                    None
+                }
+            });
+        let cant_matches = lookup_cantonese_cached(
+            bundle,
+            userdb,
+            raw,
+            prev_cjk,
+            now,
+            &mut self.seg_cache,
+        );
+        let mut cn_strong = Vec::with_capacity(cant_matches.len().min(32));
         let mut cn_comp_pool: Vec<(u64, InternalCand)> = Vec::new();
         let mut cn_top_comp = Vec::new();
         let mut cn_demoted = Vec::new();
@@ -1587,17 +1979,24 @@ impl Engine {
         let mut demoted_comp_count = 0usize;
         for m in cant_matches {
             let disp = if apply_hk {
-                if m.code == "daam" || raw_lower == "daam" {
-                    self.bundle.convert_hk_variants(&m.text)
+                let cow = if m.code.as_ref() == "daam" || raw_lower == "daam" {
+                    bundle.convert_hk_variants_cow(m.text.as_ref())
                 } else {
-                    self.bundle.convert_hk_display(&m.text)
+                    bundle.convert_hk_display_cow(m.text.as_ref())
+                };
+                match cow {
+                    Cow::Borrowed(_) => m.text.into_owned(),
+                    Cow::Owned(s) => s,
                 }
             } else {
-                m.text.clone()
+                m.text.into_owned()
             };
-            let preedit_syls = m.preedit.split_whitespace().count();
-            let disp_chars = disp.chars().count();
             let score = m.score;
+            let disp_chars_and_syls = if m.kind == CantMatchKind::Completion {
+                (disp.chars().count(), m.preedit.split_whitespace().count())
+            } else {
+                (0, 0)
+            };
             let ic = InternalCand {
                 text: disp,
                 comment: String::new(),
@@ -1627,6 +2026,7 @@ impl Engine {
                     }
                 }
                 CantMatchKind::Completion => {
+                    let (disp_chars, preedit_syls) = disp_chars_and_syls;
                     if !m.is_fuzzy_ee_multi
                         && disp_chars <= 4
                         && disp_chars <= preedit_syls + 2
@@ -1654,7 +2054,7 @@ impl Engine {
                 CantMatchKind::Partial => cn_partial.push(ic),
             }
         }
-        cn_comp_pool.sort_by(|a, b| b.0.cmp(&a.0));
+        cn_comp_pool.sort_by_key(|a| std::cmp::Reverse(a.0));
 
         let mut cn_real = cn_strong;
         if en_exact.is_empty() {
@@ -1675,9 +2075,9 @@ impl Engine {
                 InternalCand {
                     text: "噉".to_string(),
                     comment: String::new(),
-                    learn_code: "gam".to_string(),
-                    preedit: raw.clone(),
-                    consumed_len: raw.len(),
+                    learn_code: Arc::from("gam"),
+                    preedit: Arc::clone(&raw_arc),
+                    consumed_len: raw_len,
                     is_english: false,
                     is_emoji: false,
                     is_prediction: false,
@@ -1686,37 +2086,46 @@ impl Engine {
         }
 
         // 7. 2-letter HK place shortcuts (inserted after top 2 real Cantonese words!)
-        let hk_place_cands: Vec<InternalCand> = self
-            .bundle
-            .hk_places_iter(&raw_lower)
-            .map(|(txt, _)| {
-                let disp = if apply_hk {
-                    self.bundle.convert_hk_display(txt)
-                } else {
-                    txt.to_string()
-                };
-                InternalCand {
-                    text: disp,
-                    comment: String::new(),
-                    learn_code: String::new(),
-                    preedit: raw.clone(),
-                    consumed_len: raw.len(),
-                    is_english: false,
-                    is_emoji: false,
-                    is_prediction: false,
-                }
-            })
-            .collect();
+        let mut hk_place_cands: Vec<InternalCand> = Vec::new();
+        for (txt, _w) in bundle.hk_places_iter(raw_lower) {
+            let disp = if apply_hk {
+                bundle.convert_hk_display(txt)
+            } else {
+                txt.to_string()
+            };
+            hk_place_cands.push(InternalCand {
+                text: disp,
+                comment: String::new(),
+                learn_code: Arc::clone(&empty_arc),
+                preedit: Arc::clone(&raw_arc),
+                consumed_len: raw_len,
+                is_english: false,
+                is_emoji: false,
+                is_prediction: false,
+            });
+        }
 
         // Emit top real Cantonese + hk_places after #2
         let mut place_inserted = false;
         let mut cn_real_count = 0usize;
         for ic in cn_real {
-            self.push_with_emoji(&mut out, &mut seen, ic, &mut real_idx, &mut emoji_total);
+            Self::push_with_emoji(
+                bundle,
+                emoji_enabled,
+                raw_len,
+                &mut out,
+                &mut seen,
+                ic,
+                &mut real_idx,
+                &mut emoji_total,
+            );
             cn_real_count += 1;
             if cn_real_count == 2 && !hk_place_cands.is_empty() && !place_inserted {
                 for p in &hk_place_cands {
-                    self.push_with_emoji(
+                    Self::push_with_emoji(
+                        bundle,
+                        emoji_enabled,
+                        raw_len,
                         &mut out,
                         &mut seen,
                         p.clone(),
@@ -1729,7 +2138,16 @@ impl Engine {
         }
         if !place_inserted {
             for p in hk_place_cands {
-                self.push_with_emoji(&mut out, &mut seen, p, &mut real_idx, &mut emoji_total);
+                Self::push_with_emoji(
+                    bundle,
+                    emoji_enabled,
+                    raw_len,
+                    &mut out,
+                    &mut seen,
+                    p,
+                    &mut real_idx,
+                    &mut emoji_total,
+                );
             }
         }
 
@@ -1742,17 +2160,20 @@ impl Engine {
                 let out_txt = if space_armed && !em.text.starts_with(' ') {
                     format!(" {}", em.text)
                 } else {
-                    em.text.clone()
+                    em.text
                 };
-                self.push_with_emoji(
+                Self::push_with_emoji(
+                    bundle,
+                    emoji_enabled,
+                    raw_len,
                     &mut out,
                     &mut seen,
                     InternalCand {
                         text: out_txt,
                         comment: String::new(),
-                        learn_code: String::new(),
-                        preedit: raw.clone(),
-                        consumed_len: raw.len(),
+                        learn_code: Arc::clone(&empty_arc),
+                        preedit: Arc::clone(&raw_arc),
+                        consumed_len: raw_len,
                         is_english: true,
                         is_emoji: false,
                         is_prediction: false,
@@ -1769,9 +2190,9 @@ impl Engine {
                 out.push(InternalCand {
                     text: sc.text,
                     comment: sc.comment,
-                    learn_code: String::new(),
-                    preedit: raw.clone(),
-                    consumed_len: raw.len(),
+                    learn_code: Arc::clone(&empty_arc),
+                    preedit: Arc::clone(&raw_arc),
+                    consumed_len: raw_len,
                     is_english: false,
                     is_emoji: false,
                     is_prediction: false,
@@ -1781,20 +2202,47 @@ impl Engine {
 
         // 10. Top high-frequency short completions (e.g. `唔好意思` on `mhou`)
         for ic in cn_top_comp {
-            self.push_with_emoji(&mut out, &mut seen, ic, &mut real_idx, &mut emoji_total);
+            Self::push_with_emoji(
+                bundle,
+                emoji_enabled,
+                raw_len,
+                &mut out,
+                &mut seen,
+                ic,
+                &mut real_idx,
+                &mut emoji_total,
+            );
         }
 
         // 11. Partial-prefix Cantonese selection right on page 1 for Cantonese inputs
         let defer_partial = has_en_exact && !had_cn_real;
         if !defer_partial {
             for ic in cn_partial.drain(..) {
-                self.push_with_emoji(&mut out, &mut seen, ic, &mut real_idx, &mut emoji_total);
+                Self::push_with_emoji(
+                    bundle,
+                    emoji_enabled,
+                    raw_len,
+                    &mut out,
+                    &mut seen,
+                    ic,
+                    &mut real_idx,
+                    &mut emoji_total,
+                );
             }
         }
 
         // 12. Demoted sentences, noisy completions & fuzzy-ee multi-syllable Cantonese
         for ic in cn_demoted {
-            self.push_with_emoji(&mut out, &mut seen, ic, &mut real_idx, &mut emoji_total);
+            Self::push_with_emoji(
+                bundle,
+                emoji_enabled,
+                raw_len,
+                &mut out,
+                &mut seen,
+                ic,
+                &mut real_idx,
+                &mut emoji_total,
+            );
         }
 
         // 13. English prefix completions
@@ -1802,17 +2250,20 @@ impl Engine {
             let out_txt = if space_armed && !em.text.starts_with(' ') {
                 format!(" {}", em.text)
             } else {
-                em.text.clone()
+                em.text
             };
-            self.push_with_emoji(
+            Self::push_with_emoji(
+                bundle,
+                emoji_enabled,
+                raw_len,
                 &mut out,
                 &mut seen,
                 InternalCand {
                     text: out_txt,
                     comment: String::new(),
-                    learn_code: String::new(),
-                    preedit: raw.clone(),
-                    consumed_len: raw.len(),
+                    learn_code: Arc::clone(&empty_arc),
+                    preedit: Arc::clone(&raw_arc),
+                    consumed_len: raw_len,
                     is_english: true,
                     is_emoji: false,
                     is_prediction: false,
@@ -1824,13 +2275,25 @@ impl Engine {
 
         // 14. Deferred partial-prefix fallbacks (for pure exact English words like `meeting`/`date`)
         for ic in cn_partial {
-            self.push_with_emoji(&mut out, &mut seen, ic, &mut real_idx, &mut emoji_total);
+            Self::push_with_emoji(
+                bundle,
+                emoji_enabled,
+                raw_len,
+                &mut out,
+                &mut seen,
+                ic,
+                &mut real_idx,
+                &mut emoji_total,
+            );
         }
 
         self.candidates = out;
     }
 
     fn map_chinese_punct(&mut self, c: char) -> Option<String> {
+        if !self.config.full_width_punct {
+            return None;
+        }
         let s = self.session_mut();
         let out = match c {
             ',' => "，",
@@ -1845,6 +2308,9 @@ impl Engine {
             ']' => "」",
             '{' => "『",
             '}' => "』",
+            '<' => "《",
+            '>' => "》",
+            '~' => "～",
             '\\' => "、",
             '^' => "……",
             '_' => "——",
@@ -1913,6 +2379,9 @@ fn is_chinese_punct_key(c: char) -> bool {
             | ']'
             | '{'
             | '}'
+            | '<'
+            | '>'
+            | '~'
             | '\\'
             | '^'
             | '_'
@@ -1925,10 +2394,160 @@ fn is_smart_punct_key(c: char) -> bool {
     matches!(c, ',' | '.' | ';' | ':' | '?' | '!' | '(' | ')' | '"' | '\'')
 }
 
+fn is_numeric_punct_key(c: char) -> bool {
+    matches!(c, '.' | ':' | ',')
+}
+
 fn is_composition_start(c: char) -> bool {
     c.is_ascii_alphabetic() || c == '=' || c == '/'
 }
 
 fn is_calc_body_char(c: char) -> bool {
     c.is_ascii_digit() || matches!(c, '+' | '-' | '*' | '/' | '^' | '(' | ')' | '.' | '%' | ' ')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn test_engine() -> Engine {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let bundle = CompiledBundle::load_from_file(&manifest.join("../../data/jyutime.dat"))
+            .expect("load jyutime.dat");
+        Engine::new(Arc::new(bundle), Config::default(), UserDb::in_memory())
+    }
+
+    fn type_seq_output(eng: &mut Engine, seq: &str) -> String {
+        let mut out = String::new();
+        for ch in seq.chars() {
+            let ev = KeyEvent::char(ch);
+            let will_consume = eng.would_consume_key(&ev);
+            let resp = eng.process_key(ev);
+            assert_eq!(
+                will_consume, resp.handled,
+                "would_consume_key mismatch for {ch:?} in {seq:?}"
+            );
+            if let Some(t) = resp.commit_text {
+                out.push_str(&t);
+            } else if !resp.handled {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn smart_numeric_punctuation_stays_ascii() {
+        let mut eng = test_engine();
+        eng.set_clock_for_test(Some(1000));
+        assert_eq!(type_seq_output(&mut eng, "3.14"), "3.14");
+        eng.reset();
+        assert_eq!(type_seq_output(&mut eng, "12:30"), "12:30");
+        eng.reset();
+        assert_eq!(type_seq_output(&mut eng, "1,000"), "1,000");
+        eng.reset();
+        assert_eq!(type_seq_output(&mut eng, "1,000.50"), "1,000.50");
+
+        // BackSpace or Space breaks numeric arming so `.` returns to full-width `。`
+        eng.reset();
+        eng.process_key(KeyEvent::char('3'));
+        eng.process_key(KeyEvent::key(KeyCode::BackSpace));
+        assert_eq!(
+            eng.process_key(KeyEvent::char('.')).commit_text.as_deref(),
+            Some("。")
+        );
+        eng.reset();
+        eng.process_key(KeyEvent::char('3'));
+        eng.process_key(KeyEvent::key(KeyCode::Space));
+        assert_eq!(
+            eng.process_key(KeyEvent::char('.')).commit_text.as_deref(),
+            Some("。")
+        );
+    }
+
+    #[test]
+    fn self_healing_correction_demotes_mistake_and_boosts_fix() {
+        let mut eng = test_engine();
+        eng.config.emoji_enabled = false;
+        eng.set_clock_for_test(Some(2000));
+        // Type `mgoi`, pick a wrong non-emoji candidate mistakenly
+        for ch in "mgoi".chars() {
+            eng.process_key(KeyEvent::char(ch));
+        }
+        let wrong_pos = eng
+            .state()
+            .page_candidates
+            .iter()
+            .enumerate()
+            .find(|(i, c)| *i > 0 && !c.is_emoji)
+            .map(|(i, _)| i)
+            .expect("need a second non-emoji candidate on mgoi");
+        let wrong = eng.state().page_candidates[wrong_pos].text.clone();
+        let right = eng.state().page_candidates[0].text.clone();
+        let wrong_code = eng.candidates[wrong_pos].learn_code.to_string();
+        assert_ne!(wrong, right);
+        assert!(!wrong_code.is_empty());
+        let r1 = eng.process_key(KeyEvent::char(char::from_digit((wrong_pos + 1) as u32, 10).unwrap()));
+        assert_eq!(r1.commit_text.as_deref(), Some(wrong.as_str()));
+        assert!(eng.userdb.boost(&wrong_code, &wrong, 2000) > 0);
+
+        // User immediately hits BackSpace (dismissing prediction menu) and retypes `mgoi`, picks `right`
+        eng.set_clock_for_test(Some(2002));
+        let bs = eng.process_key(KeyEvent::key(KeyCode::BackSpace));
+        assert!(!bs.handled);
+        for ch in "mgoi".chars() {
+            eng.process_key(KeyEvent::char(ch));
+        }
+        let right_idx = eng
+            .state()
+            .page_candidates
+            .iter()
+            .position(|c| c.text == right)
+            .expect("right candidate missing");
+        let right_code = eng.candidates[right_idx].learn_code.to_string();
+        eng.process_key(KeyEvent::char(char::from_digit((right_idx + 1) as u32, 10).unwrap()));
+
+        assert_eq!(eng.userdb.boost(&wrong_code, &wrong, 2002), 0);
+        assert!(eng.userdb.boost(&right_code, &right, 2002) > 0);
+        assert_eq!(eng.userdb.entries[&format!("{right_code}\t{right}")].count, 2);
+    }
+
+    #[test]
+    fn auto_phrase_discovery_across_partial_commits() {
+        let mut eng = test_engine();
+        eng.config.emoji_enabled = false;
+        eng.set_clock_for_test(Some(3000));
+        for ch in "ngoseungheuisikfaan".chars() {
+            eng.process_key(KeyEvent::char(ch));
+        }
+        let (partial_pos, part_code, part_text) = eng
+            .candidates
+            .iter()
+            .enumerate()
+            .find(|(_, c)| {
+                !c.is_emoji
+                    && !c.learn_code.is_empty()
+                    && c.consumed_len > 0
+                    && c.consumed_len < eng.input.len()
+            })
+            .map(|(i, c)| (i, c.learn_code.to_string(), c.text.clone()))
+            .expect("expected at least one partial candidate on ngoseungheuisikfaan");
+        let r1 = eng.process_key(KeyEvent::char(char::from_digit((partial_pos + 1) as u32, 10).unwrap()));
+        assert_eq!(r1.commit_text.as_deref(), Some(part_text.as_str()));
+        assert!(!eng.input.is_empty(), "partial commit should keep remaining input");
+
+        // Commit the rest of the composition
+        let rest_code = eng.candidates[0].learn_code.to_string();
+        let rest_text = eng.candidates[0].text.clone();
+        let r2 = eng.process_key(KeyEvent::key(KeyCode::Space));
+        assert_eq!(r2.commit_text.as_deref(), Some(rest_text.as_str()));
+
+        let combined_code = format!("{part_code} {rest_code}");
+        let combined_text = format!("{part_text}{rest_text}");
+        assert!(
+            eng.userdb.boost(&combined_code, &combined_text, 3000) > 0,
+            "expected auto-discovered phrase ({combined_code:?} -> {combined_text:?}) in userdb"
+        );
+    }
 }

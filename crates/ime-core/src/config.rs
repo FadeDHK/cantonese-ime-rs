@@ -23,8 +23,20 @@ pub struct SyncedPrefs {
     pub auto_space_ttl_secs: i64,
     #[serde(default = "default_candidate_layout")]
     pub candidate_layout: String,
+    #[serde(default = "default_candidate_theme")]
+    pub candidate_theme: String,
+    #[serde(default = "default_candidate_density")]
+    pub candidate_density: String,
     #[serde(default = "default_font_size")]
     pub font_size: u16,
+    #[serde(default = "default_true")]
+    pub full_width_punct: bool,
+    #[serde(default)]
+    pub simplified_chinese: bool,
+    #[serde(default)]
+    pub show_jyutping_hint: bool,
+    #[serde(default)]
+    pub caps_lock_switch: bool,
     pub app_options: BTreeMap<String, AppOption>,
     #[serde(default)]
     pub updated_at: i64,
@@ -46,8 +58,22 @@ pub struct Config {
     pub auto_space_ttl_secs: i64,
     #[serde(default = "default_candidate_layout")]
     pub candidate_layout: String,
+    #[serde(default = "default_candidate_theme")]
+    pub candidate_theme: String,
+    #[serde(default = "default_candidate_density")]
+    pub candidate_density: String,
     #[serde(default = "default_font_size")]
     pub font_size: u16,
+    #[serde(default = "default_true")]
+    pub full_width_punct: bool,
+    #[serde(default)]
+    pub simplified_chinese: bool,
+    #[serde(default)]
+    pub show_jyutping_hint: bool,
+    #[serde(default)]
+    pub caps_lock_switch: bool,
+    #[serde(default)]
+    pub win_backdrop_acrylic: bool,
     #[serde(default)]
     pub sync_dir: Option<PathBuf>,
     #[serde(default = "default_device_id")]
@@ -77,6 +103,25 @@ fn default_ttl() -> i64 {
 }
 fn default_candidate_layout() -> String {
     "horizontal".to_string()
+}
+fn default_candidate_theme() -> String {
+    "system".to_string()
+}
+fn default_candidate_density() -> String {
+    "comfortable".to_string()
+}
+pub fn normalize_candidate_theme(s: &str) -> String {
+    match s {
+        "slate" | "nord" | "paper" | "ink" => s.to_string(),
+        _ => "system".to_string(),
+    }
+}
+pub fn normalize_candidate_density(s: &str) -> String {
+    if s == "compact" {
+        "compact".to_string()
+    } else {
+        "comfortable".to_string()
+    }
 }
 fn default_font_size() -> u16 {
     16
@@ -128,6 +173,10 @@ fn default_app_options() -> BTreeMap<String, AppOption> {
         "wezterm-gui.exe",
         "alacritty.exe",
         "wt.exe",
+        "git-bash.exe",
+        "idea64.exe",
+        "nvim.exe",
+        "mstsc.exe",
     ] {
         m.insert(app.to_string(), AppOption { ascii_mode: true });
     }
@@ -144,7 +193,14 @@ impl Default for Config {
             shift_switch: true,
             auto_space_ttl_secs: default_ttl(),
             candidate_layout: default_candidate_layout(),
+            candidate_theme: default_candidate_theme(),
+            candidate_density: default_candidate_density(),
             font_size: default_font_size(),
+            full_width_punct: true,
+            simplified_chinese: false,
+            show_jyutping_hint: false,
+            caps_lock_switch: false,
+            win_backdrop_acrylic: false,
             sync_dir: None,
             device_id: default_device_id(),
             auto_sync_enabled: true,
@@ -170,9 +226,6 @@ impl Config {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("建立設定目錄失敗：{e}"))?;
-        }
         let s = serde_json::to_string_pretty(self).map_err(|e| format!("序列化設定失敗：{e}"))?;
         crate::fs_util::atomic_write(path, s.as_bytes(), false)
     }
@@ -186,7 +239,13 @@ impl Config {
             shift_switch: self.shift_switch,
             auto_space_ttl_secs: self.auto_space_ttl_secs,
             candidate_layout: normalize_layout(&self.candidate_layout),
+            candidate_theme: normalize_candidate_theme(&self.candidate_theme),
+            candidate_density: normalize_candidate_density(&self.candidate_density),
             font_size: self.font_size.clamp(13, 24),
+            full_width_punct: self.full_width_punct,
+            simplified_chinese: self.simplified_chinese,
+            show_jyutping_hint: self.show_jyutping_hint,
+            caps_lock_switch: self.caps_lock_switch,
             app_options: self.app_options.clone(),
             updated_at: self.updated_at,
         }
@@ -204,7 +263,13 @@ impl Config {
         self.shift_switch = remote.shift_switch;
         self.auto_space_ttl_secs = remote.auto_space_ttl_secs.clamp(3, 30);
         self.candidate_layout = normalize_layout(&remote.candidate_layout);
+        self.candidate_theme = normalize_candidate_theme(&remote.candidate_theme);
+        self.candidate_density = normalize_candidate_density(&remote.candidate_density);
         self.font_size = remote.font_size.clamp(13, 24);
+        self.full_width_punct = remote.full_width_punct;
+        self.simplified_chinese = remote.simplified_chinese;
+        self.show_jyutping_hint = remote.show_jyutping_hint;
+        self.caps_lock_switch = remote.caps_lock_switch;
         self.app_options = remote.app_options.clone();
         self.updated_at = remote.updated_at;
         true
@@ -214,10 +279,55 @@ impl Config {
         if let Some(opt) = self.app_options.get(app_id) {
             return opt.ascii_mode;
         }
-        let lower = app_id.to_lowercase();
-        self.app_options
-            .get(&lower)
-            .map(|o| o.ascii_mode)
-            .unwrap_or(false)
+        if app_id.bytes().any(|b| b.is_ascii_uppercase()) {
+            let lower = app_id.to_lowercase();
+            return self
+                .app_options
+                .get(&lower)
+                .map(|o| o.ascii_mode)
+                .unwrap_or(false);
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_defaults_theme_and_density() {
+        let legacy = r#"{"page_size":6,"candidate_layout":"vertical","font_size":18}"#;
+        let cfg: Config = serde_json::from_str(legacy).expect("legacy config must deserialize");
+        assert_eq!(cfg.page_size, 6);
+        assert_eq!(cfg.candidate_layout, "vertical");
+        assert_eq!(cfg.font_size, 18);
+        assert_eq!(cfg.candidate_theme, "system");
+        assert_eq!(cfg.candidate_density, "comfortable");
+    }
+
+    #[test]
+    fn synced_prefs_roundtrip_and_normalize_theme_density() {
+        let mut local = Config {
+            updated_at: 10,
+            ..Default::default()
+        };
+        let mut remote = local.to_synced_prefs();
+        assert_eq!(remote.candidate_theme, "system");
+        assert_eq!(remote.candidate_density, "comfortable");
+
+        remote.candidate_theme = "nord".to_string();
+        remote.candidate_density = "compact".to_string();
+        remote.updated_at = 20;
+        assert!(local.apply_synced_prefs(&remote));
+        assert_eq!(local.candidate_theme, "nord");
+        assert_eq!(local.candidate_density, "compact");
+
+        remote.candidate_theme = "unknown_theme".to_string();
+        remote.candidate_density = "giant".to_string();
+        remote.updated_at = 30;
+        assert!(local.apply_synced_prefs(&remote));
+        assert_eq!(local.candidate_theme, "system");
+        assert_eq!(local.candidate_density, "comfortable");
     }
 }

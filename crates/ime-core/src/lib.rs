@@ -10,6 +10,7 @@ pub mod hk_priority;
 pub mod predict;
 pub mod segmenter;
 pub mod shortcuts;
+pub mod update_check;
 pub mod userdb;
 
 pub use config::{AppOption, Config, SyncedPrefs};

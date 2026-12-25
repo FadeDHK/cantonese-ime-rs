@@ -74,6 +74,8 @@ fn parse_pct_weight(col: &str) -> u32 {
     s.parse::<u32>().unwrap_or(0)
 }
 
+type BigramHead = (String, u32, Vec<(String, u32)>);
+
 fn compile(rime_dir: &Path) -> Result<BundleBuilder, String> {
     let mut bundle = BundleBuilder::default();
 
@@ -105,16 +107,16 @@ fn compile(rime_dir: &Path) -> Result<BundleBuilder, String> {
             }
         }
     }
-    let mut bg_heads: Vec<(String, u32, Vec<(String, u32)>)> = bg_acc
+    let mut bg_heads: Vec<BigramHead> = bg_acc
         .into_iter()
         .map(|(h, mut v)| {
-            v.sort_by(|a, b| b.1.cmp(&a.1));
+            v.sort_by_key(|a| std::cmp::Reverse(a.1));
             v.truncate(8);
             let max_f = v.first().map(|x| x.1).unwrap_or(0);
             (h, max_f, v)
         })
         .collect();
-    bg_heads.sort_by(|a, b| b.1.cmp(&a.1));
+    bg_heads.sort_by_key(|a| std::cmp::Reverse(a.1));
     bg_heads.truncate(2500);
     for (h, _, v) in bg_heads {
         bundle
@@ -140,12 +142,13 @@ fn compile(rime_dir: &Path) -> Result<BundleBuilder, String> {
         if !in_body || s.is_empty() || s.starts_with('#') {
             continue;
         }
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 2 {
+        let mut cols = line.split('\t');
+        let (Some(col0), Some(col1)) = (cols.next(), cols.next()) else {
             continue;
-        }
-        let ch_str = cols[0].trim();
-        let rd = cols[1].trim();
+        };
+        let col2 = cols.next();
+        let ch_str = col0.trim();
+        let rd = col1.trim();
         if ch_str.is_empty() || rd.is_empty() {
             continue;
         }
@@ -155,8 +158,8 @@ fn compile(rime_dir: &Path) -> Result<BundleBuilder, String> {
         }
         canonical_toned_set.insert(rd.to_string());
 
-        let pct = cols.get(2).map(|c| parse_pct_weight(c)).unwrap_or(10_000);
-        let is_zero_pct = cols.get(2).is_some_and(|c| c.trim() == "0%");
+        let pct = col2.map(parse_pct_weight).unwrap_or(10_000);
+        let is_zero_pct = col2.is_some_and(|c| c.trim() == "0%");
         let base_freq = essay_freq.get(ch_str).copied().unwrap_or(10);
         let weight = if is_zero_pct {
             (base_freq / 20).max(1)
@@ -183,7 +186,7 @@ fn compile(rime_dir: &Path) -> Result<BundleBuilder, String> {
     }
 
     for v in char_readings.values_mut() {
-        v.sort_by(|a, b| b.2.cmp(&a.2));
+        v.sort_by_key(|a| std::cmp::Reverse(a.2));
         // Deduplicate by untoned syllable keeping highest pct
         let mut seen_u = HashSet::new();
         v.retain(|(u, _, _)| seen_u.insert(u.clone()));
@@ -211,12 +214,13 @@ fn compile(rime_dir: &Path) -> Result<BundleBuilder, String> {
             if !body || s.is_empty() || s.starts_with('#') {
                 continue;
             }
-            let cols: Vec<&str> = line.split('\t').collect();
-            if cols.len() < 2 {
+            let mut cols = line.split('\t');
+            let (Some(col0), Some(col1)) = (cols.next(), cols.next()) else {
                 continue;
-            }
-            let word = cols[0].trim();
-            let raw_code = cols[1].trim();
+            };
+            let col2 = cols.next();
+            let word = col0.trim();
+            let raw_code = col1.trim();
             if word.is_empty() || raw_code.is_empty() {
                 continue;
             }
@@ -244,7 +248,7 @@ fn compile(rime_dir: &Path) -> Result<BundleBuilder, String> {
                 continue;
             }
             let code = untoned_parts.join(" ");
-            let explicit_wt = cols.get(2).and_then(|c| c.trim().parse::<u32>().ok());
+            let explicit_wt = col2.and_then(|c| c.trim().parse::<u32>().ok());
             let weight = explicit_wt
                 .or_else(|| essay_freq.get(word).copied())
                 .unwrap_or(default_wt);
@@ -563,11 +567,15 @@ fn compile(rime_dir: &Path) -> Result<BundleBuilder, String> {
         while idx < raw_phrases.len() && raw_phrases[idx].0 == code {
             let (_, ref text, ref tones, weight) = raw_phrases[idx];
             if text.len() <= u16::MAX as usize && group_count < u16::MAX as usize {
-                let (text_off, text_len) = *text_intern.entry(text.clone()).or_insert_with(|| {
+                let (text_off, text_len) = if let Some(&v) = text_intern.get(text) {
+                    v
+                } else {
                     let off = text_arena.len() as u32;
                     text_arena.extend_from_slice(text.as_bytes());
-                    (off, text.len() as u16)
-                });
+                    let v = (off, text.len() as u16);
+                    text_intern.insert(text.clone(), v);
+                    v
+                };
                 let flags = if has_cjk(text) && !text.bytes().any(|b| b.is_ascii_alphanumeric()) {
                     PHRASE_FLAG_PURE_CJK
                 } else {
@@ -606,7 +614,7 @@ fn compile(rime_dir: &Path) -> Result<BundleBuilder, String> {
         if ab.len() > 3 {
             continue;
         }
-        items.sort_by(|a, b| b.1.cmp(&a.1));
+        items.sort_by_key(|a| std::cmp::Reverse(a.1));
         let mut seen_t = HashSet::new();
         for (txt, wt) in items {
             if seen_t.insert(txt.clone()) {
@@ -627,11 +635,15 @@ fn compile(rime_dir: &Path) -> Result<BundleBuilder, String> {
         }
         let mut ab_bytes = [0u8; 3];
         ab_bytes[..ab.len()].copy_from_slice(ab.as_bytes());
-        let (text_off, text_len) = *abbrev_intern.entry(txt.clone()).or_insert_with(|| {
+        let (text_off, text_len) = if let Some(&v) = abbrev_intern.get(&txt) {
+            v
+        } else {
             let off = abbrev_arena.len() as u32;
             abbrev_arena.extend_from_slice(txt.as_bytes());
-            (off, txt.len() as u16)
-        });
+            let v = (off, txt.len() as u16);
+            abbrev_intern.insert(txt, v);
+            v
+        };
         abbrev_phrases.push(CompactAbbrev {
             abbrev: ab_bytes,
             abbrev_len: ab.len() as u8,
@@ -678,19 +690,19 @@ fn load_simple_table(path: &Path) -> Result<HashMap<String, Vec<(String, u32)>>,
         if s.is_empty() || s.starts_with('#') {
             continue;
         }
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() < 2 {
+        let mut cols = line.split('\t');
+        let (Some(col0), Some(col1)) = (cols.next(), cols.next()) else {
             continue;
-        }
-        let text = cols[0].trim().to_string();
-        let code = cols[1].trim().to_lowercase();
-        let wt = cols.get(2).and_then(|c| c.trim().parse::<u32>().ok()).unwrap_or(100);
+        };
+        let text = col0.trim().to_string();
+        let code = col1.trim().to_lowercase();
+        let wt = cols.next().and_then(|c| c.trim().parse::<u32>().ok()).unwrap_or(100);
         if !text.is_empty() && !code.is_empty() {
             map.entry(code).or_default().push((text, wt));
         }
     }
     for v in map.values_mut() {
-        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.sort_by_key(|a| std::cmp::Reverse(a.1));
     }
     Ok(map)
 }
@@ -739,11 +751,11 @@ fn load_english_dicts(rime_dir: &Path) -> Result<(Vec<u8>, Vec<CompactEnglish>),
             if !body || s.is_empty() || s.starts_with('#') {
                 continue;
             }
-            let cols: Vec<&str> = line.split('\t').collect();
-            let text = cols[0].trim();
-            let code = cols.get(1).map(|c| c.trim()).unwrap_or(text);
+            let mut cols = line.split('\t');
+            let text = cols.next().unwrap_or("").trim();
+            let code = cols.next().map(str::trim).unwrap_or(text);
             let wt = cols
-                .get(2)
+                .next()
                 .and_then(|c| c.trim().parse::<u32>().ok())
                 .unwrap_or_else(|| base_wt.saturating_sub(idx / 40));
             idx += 1;
@@ -768,19 +780,25 @@ fn load_english_dicts(rime_dir: &Path) -> Result<(Vec<u8>, Vec<CompactEnglish>),
         if key_lower.len() > u16::MAX as usize || text.len() > u16::MAX as usize {
             continue;
         }
-        let (key_off, key_len) = *intern.entry(key_lower.clone()).or_insert_with(|| {
+        let (key_off, key_len) = if let Some(&v) = intern.get(&key_lower) {
+            v
+        } else {
             let off = arena.len() as u32;
             arena.extend_from_slice(key_lower.as_bytes());
-            (off, key_lower.len() as u16)
-        });
+            let v = (off, key_lower.len() as u16);
+            intern.insert(key_lower.clone(), v);
+            v
+        };
         let (text_off, text_len) = if text == key_lower {
             (key_off, key_len)
+        } else if let Some(&v) = intern.get(&text) {
+            v
         } else {
-            *intern.entry(text.clone()).or_insert_with(|| {
-                let off = arena.len() as u32;
-                arena.extend_from_slice(text.as_bytes());
-                (off, text.len() as u16)
-            })
+            let off = arena.len() as u32;
+            arena.extend_from_slice(text.as_bytes());
+            let v = (off, text.len() as u16);
+            intern.insert(text, v);
+            v
         };
         out.push(CompactEnglish {
             key_off,

@@ -12,12 +12,13 @@ use windows::core::{implement, w, Interface, Result, BSTR, GUID, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, E_FAIL, HINSTANCE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, SelectObject, SetBkColor, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER,
+    DrawTextW, SelectObject, SetBkColor, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER,
     DT_NOCLIP, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_BOLD, HBITMAP, HGDIOBJ, OPAQUE,
     OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::TextServices::{
     ITfLangBarItemButton, ITfLangBarItemButton_Impl, ITfLangBarItemSink, ITfLangBarItem_Impl,
     ITfMenu, ITfSource, ITfSource_Impl, TfLBIClick, TF_LANGBARITEMINFO, TF_LBI_CLK_LEFT,
@@ -25,9 +26,9 @@ use windows::Win32::UI::TextServices::{
     TF_LBI_STYLE_SHOWNINTRAY, TF_LBI_TOOLTIP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CopyIcon, CreateIconIndirect, CreatePopupMenu, DestroyMenu, GetCursorPos,
-    GetForegroundWindow, SetForegroundWindow, TrackPopupMenuEx, HICON, ICONINFO, MF_SEPARATOR,
-    MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    AppendMenuW, CopyIcon, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu,
+    GetCursorPos, GetForegroundWindow, SetForegroundWindow, TrackPopupMenuEx, HICON, ICONINFO,
+    MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
 };
 
 /// Standard TSF `GUID_LBI_INPUTMODE` so Windows 11 places the mode indicator (`中` / `英`)
@@ -189,10 +190,14 @@ impl ITfLangBarItem_Impl for LangBarButton_Impl {
             info.dwStyle =
                 TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_BTN_MENU | TF_LBI_STYLE_SHOWNINTRAY;
             info.ulSort = 0;
-            let desc: Vec<u16> = "JyutIME 中／英模式".encode_utf16().collect();
-            let copy_len = desc.len().min(info.szDescription.len() - 1);
             info.szDescription.fill(0);
-            info.szDescription[..copy_len].copy_from_slice(&desc[..copy_len]);
+            let max_len = info.szDescription.len() - 1;
+            for (dst, ch) in info.szDescription[..max_len]
+                .iter_mut()
+                .zip("JyutIME 中／英模式".encode_utf16())
+            {
+                *dst = ch;
+            }
         }
         Ok(())
     }
@@ -321,10 +326,29 @@ fn unadvise_langbar_sink(slot_cell: &RefCell<LangBarSinkSlot>, dwcookie: u32) ->
 struct IconCache {
     light_taskbar: bool,
     checked_at: Option<std::time::Instant>,
+    icon_size: i32,
     zh_light: isize,
     zh_dark: isize,
     en_light: isize,
     en_dark: isize,
+}
+
+impl IconCache {
+    fn clear_icons(&mut self) {
+        for slot in [
+            &mut self.zh_light,
+            &mut self.zh_dark,
+            &mut self.en_light,
+            &mut self.en_dark,
+        ] {
+            if *slot != 0 {
+                unsafe {
+                    let _ = DestroyIcon(HICON(*slot as *mut c_void));
+                }
+                *slot = 0;
+            }
+        }
+    }
 }
 
 static ICON_CACHE: std::sync::OnceLock<std::sync::Mutex<IconCache>> = std::sync::OnceLock::new();
@@ -334,12 +358,23 @@ fn icon_cache() -> &'static std::sync::Mutex<IconCache> {
         std::sync::Mutex::new(IconCache {
             light_taskbar: false,
             checked_at: None,
+            icon_size: 0,
             zh_light: 0,
             zh_dark: 0,
             en_light: 0,
             en_dark: 0,
         })
     })
+}
+
+fn taskbar_icon_size() -> i32 {
+    let dpi = unsafe { GetDpiForSystem() } as i32;
+    let raw = if dpi > 0 {
+        (32 * dpi + 48) / 96
+    } else {
+        32
+    };
+    raw.clamp(32, 64) & !1
 }
 
 fn is_system_light_theme_cached() -> bool {
@@ -359,7 +394,12 @@ fn is_system_light_theme_cached() -> bool {
 }
 
 fn cached_glyph_icon(ascii: bool, light_taskbar: bool) -> HICON {
+    let size = taskbar_icon_size();
     let base_raw = if let Ok(mut c) = icon_cache().lock() {
+        if c.icon_size != size {
+            c.clear_icons();
+            c.icon_size = size;
+        }
         let slot = match (ascii, light_taskbar) {
             (false, true) => &mut c.zh_light,
             (false, false) => &mut c.zh_dark,
@@ -367,7 +407,7 @@ fn cached_glyph_icon(ascii: bool, light_taskbar: bool) -> HICON {
             (true, false) => &mut c.en_dark,
         };
         if *slot == 0 {
-            let h = create_glyph_icon(if ascii { "英" } else { "中" }, light_taskbar);
+            let h = create_glyph_icon(if ascii { "英" } else { "中" }, light_taskbar, size);
             *slot = h.0 as isize;
         }
         *slot
@@ -375,7 +415,7 @@ fn cached_glyph_icon(ascii: bool, light_taskbar: bool) -> HICON {
         0
     };
     if base_raw == 0 {
-        return create_glyph_icon(if ascii { "英" } else { "中" }, light_taskbar);
+        return create_glyph_icon(if ascii { "英" } else { "中" }, light_taskbar, size);
     }
     unsafe { CopyIcon(HICON(base_raw as *mut c_void)).unwrap_or_default() }
 }
@@ -397,42 +437,62 @@ fn is_system_light_theme() -> bool {
     status.is_ok() && val != 0
 }
 
-fn create_glyph_icon(glyph: &str, light_taskbar: bool) -> HICON {
-    const SIZE: i32 = 32;
+/// Render a crisp, 2x-supersampled grayscale anti-aliased 32bpp premultiplied HICON
+/// with a deterministic zeroed AND mask and guaranteed GDI cleanup on every path.
+fn create_glyph_icon(glyph: &str, light_taskbar: bool, target_size: i32) -> HICON {
+    let size = target_size.clamp(16, 64);
+    let hi = size * 2;
     unsafe {
         let hdc = CreateCompatibleDC(None);
-        if hdc.0.is_null() {
+        if hdc.is_invalid() {
             return HICON::default();
         }
 
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: SIZE,
-                biHeight: -SIZE,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
+        let make_dib = |dim: i32| -> Option<(HBITMAP, *mut c_void)> {
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: dim,
+                    biHeight: -dim,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+            if bmp.is_invalid() || bits.is_null() {
+                if !bmp.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                }
+                return None;
+            }
+            Some((bmp, bits))
         };
 
-        let mut bits: *mut c_void = std::ptr::null_mut();
-        let Ok(color_bmp) = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+        let Some((hi_bmp, hi_bits)) = make_dib(hi) else {
             let _ = DeleteDC(hdc);
             return HICON::default();
         };
-        if color_bmp.0.is_null() || bits.is_null() {
+        let Some((out_bmp, out_bits)) = make_dib(size) else {
+            let _ = DeleteObject(HGDIOBJ(hi_bmp.0));
+            let _ = DeleteDC(hdc);
+            return HICON::default();
+        };
+
+        let old_bmp = SelectObject(hdc, HGDIOBJ(hi_bmp.0));
+        if old_bmp.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(out_bmp.0));
+            let _ = DeleteObject(HGDIOBJ(hi_bmp.0));
             let _ = DeleteDC(hdc);
             return HICON::default();
         }
 
-        let old_bmp = SelectObject(hdc, HGDIOBJ(color_bmp.0));
-
-        let font_name: Vec<u16> = "Microsoft JhengHei UI\0".encode_utf16().collect();
+        let font_height = -((hi * 3) / 4);
         let font = CreateFontW(
-            -24,
+            font_height,
             0,
             0,
             0,
@@ -443,11 +503,11 @@ fn create_glyph_icon(glyph: &str, light_taskbar: bool) -> HICON {
             DEFAULT_CHARSET.0 as u32,
             OUT_DEFAULT_PRECIS.0 as u32,
             CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
+            ANTIALIASED_QUALITY.0 as u32,
             FF_DONTCARE.0 as u32,
-            PCWSTR(font_name.as_ptr()),
+            w!("Microsoft JhengHei UI"),
         );
-        let old_font = if !font.0.is_null() {
+        let old_font = if !font.is_invalid() {
             SelectObject(hdc, HGDIOBJ(font.0))
         } else {
             HGDIOBJ::default()
@@ -459,14 +519,22 @@ fn create_glyph_icon(glyph: &str, light_taskbar: bool) -> HICON {
 
         let mut rc = RECT {
             left: 0,
-            top: -1,
-            right: SIZE,
-            bottom: SIZE,
+            top: -(hi / 32),
+            right: hi,
+            bottom: hi,
         };
-        let mut wtxt: Vec<u16> = glyph.encode_utf16().collect();
+        let mut wbuf = [0u16; 8];
+        let mut wlen = 0usize;
+        for u in glyph.encode_utf16() {
+            if wlen >= wbuf.len() {
+                break;
+            }
+            wbuf[wlen] = u;
+            wlen += 1;
+        }
         let _ = DrawTextW(
             hdc,
-            &mut wtxt,
+            &mut wbuf[..wlen],
             &mut rc,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP,
         );
@@ -476,44 +544,91 @@ fn create_glyph_icon(glyph: &str, light_taskbar: bool) -> HICON {
         } else {
             (0xFF, 0xFF, 0xFF)
         };
-        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (SIZE * SIZE) as usize);
-        for px in pixels.iter_mut() {
-            let r = (*px >> 16) & 0xFF;
-            let g = (*px >> 8) & 0xFF;
-            let b = *px & 0xFF;
-            let a = r.max(g).max(b);
-            if a == 0 {
-                *px = 0;
-            } else {
-                let pr = (tr * a) / 255;
-                let pg = (tg * a) / 255;
-                let pb = (tb * a) / 255;
-                *px = (a << 24) | (pr << 16) | (pg << 8) | pb;
+        let hi_px = std::slice::from_raw_parts(hi_bits as *const u32, (hi * hi) as usize);
+        let out_px = std::slice::from_raw_parts_mut(out_bits as *mut u32, (size * size) as usize);
+        let hi_u = hi as usize;
+        let sz_u = size as usize;
+        for y in 0..sz_u {
+            let y0 = y * 2 * hi_u;
+            let y1 = y0 + hi_u;
+            for x in 0..sz_u {
+                let x0 = x * 2;
+                let sample = |p: u32| -> u32 {
+                    let r = (p >> 16) & 0xFF;
+                    let g = (p >> 8) & 0xFF;
+                    let b = p & 0xFF;
+                    (r + g + b) / 3
+                };
+                let cov = (sample(hi_px[y0 + x0])
+                    + sample(hi_px[y0 + x0 + 1])
+                    + sample(hi_px[y1 + x0])
+                    + sample(hi_px[y1 + x0 + 1])
+                    + 2)
+                    / 4;
+                if cov == 0 {
+                    out_px[y * sz_u + x] = 0;
+                } else {
+                    let pr = (tr * cov + 127) / 255;
+                    let pg = (tg * cov + 127) / 255;
+                    let pb = (tb * cov + 127) / 255;
+                    out_px[y * sz_u + x] = (cov << 24) | (pr << 16) | (pg << 8) | pb;
+                }
             }
         }
 
-        if !old_font.0.is_null() {
+        if !old_font.is_invalid() && !old_font.0.is_null() {
             SelectObject(hdc, old_font);
         }
-        if !font.0.is_null() {
+        if !font.is_invalid() {
             let _ = DeleteObject(HGDIOBJ(font.0));
         }
         SelectObject(hdc, old_bmp);
+        let _ = DeleteObject(HGDIOBJ(hi_bmp.0));
         let _ = DeleteDC(hdc);
 
-        let mask_bmp = CreateBitmap(SIZE, SIZE, 1, 1, None);
-        let icon_info = ICONINFO {
-            fIcon: BOOL(1),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: mask_bmp,
-            hbmColor: color_bmp,
-        };
-        let hicon = CreateIconIndirect(&icon_info).unwrap_or_default();
-        if !mask_bmp.0.is_null() {
+        // Deterministic zeroed 1bpp AND mask so Windows honors the 32bpp alpha channel cleanly.
+        let mask_stride = ((size + 15) / 16) * 2;
+        let mask_bytes = vec![0u8; (mask_stride * size) as usize];
+        let mask_bmp = CreateBitmap(
+            size,
+            size,
+            1,
+            1,
+            Some(mask_bytes.as_ptr() as *const c_void),
+        );
+        let hicon = if !mask_bmp.is_invalid() {
+            let icon_info = ICONINFO {
+                fIcon: BOOL(1),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: mask_bmp,
+                hbmColor: out_bmp,
+            };
+            let h = CreateIconIndirect(&icon_info).unwrap_or_default();
             let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
-        }
-        let _ = DeleteObject(HGDIOBJ(color_bmp.0));
+            h
+        } else {
+            HICON::default()
+        };
+        let _ = DeleteObject(HGDIOBJ(out_bmp.0));
         hicon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyph_icon_renders_valid_hicon_at_multiple_dpis() {
+        for size in [32, 48, 64] {
+            for (glyph, light) in [("中", false), ("中", true), ("英", false), ("英", true)] {
+                let h = create_glyph_icon(glyph, light, size);
+                assert!(!h.0.is_null(), "failed to create icon for {glyph} light={light} size={size}");
+                unsafe {
+                    let _ = DestroyIcon(h);
+                }
+            }
+        }
     }
 }

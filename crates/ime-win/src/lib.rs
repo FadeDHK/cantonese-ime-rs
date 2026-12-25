@@ -20,7 +20,7 @@ mod win_entry {
     use crate::tsf::JyutTextService;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
-    use windows::core::{implement, w, Interface, Result, GUID, HRESULT, PCWSTR};
+    use windows::core::{implement, Interface, Result, GUID, HRESULT, PCWSTR};
     use windows::Win32::Foundation::{
         BOOL, CLASS_E_CLASSNOTAVAILABLE, E_FAIL, E_OUTOFMEMORY, E_POINTER, HINSTANCE, S_FALSE, S_OK,
     };
@@ -34,7 +34,8 @@ mod win_entry {
     };
     use windows::Win32::UI::TextServices::{
         CLSID_TF_CategoryMgr, CLSID_TF_InputProcessorProfiles, ITfCategoryMgr,
-        ITfInputProcessorProfileMgr, GUID_TFCAT_TIPCAP_COMLESS,
+        ITfInputProcessorProfileMgr, GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+        GUID_TFCAT_TIPCAP_COMLESS,
         GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT, GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
         GUID_TFCAT_TIPCAP_SECUREMODE, GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT,
         GUID_TFCAT_TIPCAP_UIELEMENTENABLED, GUID_TFCAT_TIP_KEYBOARD,
@@ -243,12 +244,12 @@ mod win_entry {
                     GUID_TFCAT_TIPCAP_COMLESS,
                     GUID_TFCAT_TIPCAP_SECUREMODE,
                     GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+                    GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
                 ] {
                     let _ = cat.RegisterCategory(&CLSID_JYUTIME, &category, &CLSID_JYUTIME);
                 }
             }
         }
-        let _ = w!("ok");
         S_OK
     }
 
@@ -275,6 +276,7 @@ mod win_entry {
                     GUID_TFCAT_TIPCAP_COMLESS,
                     GUID_TFCAT_TIPCAP_SECUREMODE,
                     GUID_TFCAT_TIPCAP_INPUTMODECOMPARTMENT,
+                    GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
                 ] {
                     let _ = cat.UnregisterCategory(&CLSID_JYUTIME, &category, &CLSID_JYUTIME);
                 }

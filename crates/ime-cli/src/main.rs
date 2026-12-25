@@ -10,6 +10,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut data_path = PathBuf::from("data/jyutime.dat");
     let mut eval_inputs: Vec<String> = Vec::new();
+    let mut bench_mode = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -26,6 +27,9 @@ fn main() {
                     i += 1;
                 }
             }
+            "--bench" => {
+                bench_mode = true;
+            }
             _ => {}
         }
         i += 1;
@@ -41,6 +45,89 @@ fn main() {
         bundle.english_count(),
     );
     let mut eng = Engine::new(Arc::new(bundle), Config::default(), UserDb::in_memory());
+
+    if bench_mode {
+        let queries = [
+            "gam",
+            "m",
+            "seungheui",
+            "seungheoi",
+            "seungtai",
+            "bunye",
+            "gamnei",
+            "houa",
+            "mgoi",
+            "ngoseungheuisikfaan",
+            "yigaahougui",
+            "ngoheuisikfaanlaa",
+            "camyatmgoinei",
+            "hello",
+            "github",
+        ];
+        println!(
+            "{:<22} {:>8} {:>8} {:>8}  Top-1",
+            "Query", "p50 µs", "p95 µs", "max µs"
+        );
+        for q in queries {
+            for _ in 0..5 {
+                eng.reset();
+                for ch in q.chars() {
+                    eng.process_key(KeyEvent::char(ch));
+                }
+            }
+            let mut times = Vec::with_capacity(50);
+            for _ in 0..50 {
+                eng.reset();
+                let t = Instant::now();
+                for ch in q.chars() {
+                    eng.process_key(KeyEvent::char(ch));
+                }
+                times.push(t.elapsed().as_micros());
+            }
+            times.sort_unstable();
+            let top1 = eng
+                .state()
+                .page_candidates
+                .first()
+                .map(|c| c.text.clone())
+                .unwrap_or_default();
+            println!(
+                "{:<22} {:>8} {:>8} {:>8}  {}",
+                q,
+                times[25],
+                times[47],
+                times[49],
+                top1
+            );
+        }
+        let target = "ngoseungheuisikfaan";
+        let mut p50_sum = 0u128;
+        println!("\nIncremental prefix typing ({target}):");
+        for end in 1..=target.len() {
+            let prefix = &target[..end];
+            for _ in 0..5 {
+                eng.reset();
+                for ch in prefix.chars() {
+                    eng.process_key(KeyEvent::char(ch));
+                }
+            }
+            let mut times = Vec::with_capacity(30);
+            for _ in 0..30 {
+                eng.reset();
+                let t = Instant::now();
+                for ch in prefix.chars() {
+                    eng.process_key(KeyEvent::char(ch));
+                }
+                times.push(t.elapsed().as_micros());
+            }
+            times.sort_unstable();
+            let p50 = times[15];
+            p50_sum += p50;
+            println!("  {prefix:<22} p50={p50:5} µs  p95={:5} µs", times[28]);
+        }
+        println!("sum_of_prefix_warm_p50_us = {p50_sum} µs");
+        return;
+    }
 
     if !eval_inputs.is_empty() {
         for q in eval_inputs {

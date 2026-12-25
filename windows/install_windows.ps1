@@ -46,8 +46,9 @@ if (Test-Path $TrayExe) {
     Get-Process -Name "jyutime-tray" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 150
     Copy-Item $TrayExe "$InstallDir\jyutime-tray.exe" -Force
-    # Register auto-start in current user's Run key so tray icon stays present after login
-    $RunKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+    # Register auto-start in HKLM Run key (matching Inno Setup) and remove stale HKCU entry
+    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "JyutIME" -ErrorAction SilentlyContinue
+    $RunKey = "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run"
     if (Test-Path $RunKey) {
         Set-ItemProperty -Path $RunKey -Name "JyutIME" -Value "`"$InstallDir\jyutime-tray.exe`""
     }
@@ -67,6 +68,8 @@ if (Test-Path $SettingsExe) {
     $Shortcut.Save()
 }
 regsvr32 /s "$InstallDir\jyutime_tsf.dll"
+# Clean up unwanted zh-HK US substitute entry if present
+Remove-ItemProperty -Path "HKCU:\Keyboard Layout\Substitutes" -Name "00000c04" -ErrorAction SilentlyContinue
 
 # Trigger live deploy reload & refresh ctfmon.exe so Windows TSF updates icons/profiles immediately
 $UserDir = Join-Path $env:APPDATA "JyutIME"

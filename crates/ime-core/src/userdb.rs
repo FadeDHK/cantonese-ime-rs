@@ -12,18 +12,34 @@ pub struct UserEntry {
     pub last_used: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserDbRow {
+    pub raw_key: String,
+    pub code: String,
+    pub text: String,
+    pub count: u32,
+    pub last_used: i64,
+    pub is_bigram: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UserDb {
     #[serde(default)]
     pub entries: BTreeMap<String, UserEntry>,
     #[serde(default)]
     pub cleared_at: i64,
+    #[serde(default)]
+    pub deleted_keys: BTreeMap<String, i64>,
     /// Secondary zero-alloc lookup index keyed by canonical `code` -> `(text, count, last_used)`.
     #[serde(skip)]
     index: HashMap<String, Vec<(String, u32, i64)>>,
     /// Secondary zero-alloc personal bigram index keyed by `prev_tail` -> `(cur_text, count, last_used)`.
     #[serde(skip)]
     bigram_index: HashMap<String, Vec<(String, u32, i64)>>,
+    #[serde(skip)]
+    phrase_count: usize,
+    #[serde(skip)]
+    bigram_count: usize,
     #[serde(skip)]
     path: Option<PathBuf>,
     #[serde(skip)]
@@ -54,16 +70,13 @@ fn recency_bonus(now_epoch: i64, last_used: i64) -> u64 {
 }
 
 fn last_n_chars(s: &str, n: usize) -> &str {
-    let total = s.chars().count();
-    if total <= n {
-        return s;
+    if n == 0 {
+        return "";
     }
-    let idx = s
-        .char_indices()
-        .nth(total - n)
-        .map(|(i, _)| i)
-        .unwrap_or(0);
-    &s[idx..]
+    match s.char_indices().rev().nth(n - 1) {
+        Some((i, _)) => &s[i..],
+        None => s,
+    }
 }
 
 impl UserDb {
@@ -91,19 +104,40 @@ impl UserDb {
     fn rebuild_index(&mut self) {
         self.index.clear();
         self.bigram_index.clear();
+        let mut phrases = 0usize;
+        let mut bigrams = 0usize;
         for (k, e) in &self.entries {
             if let Some(rest) = k.strip_prefix("@bg\t") {
+                bigrams += 1;
                 if let Some((prev_tail, cur_text)) = rest.split_once('\t') {
                     self.bigram_index
                         .entry(prev_tail.to_string())
                         .or_default()
                         .push((cur_text.to_string(), e.count, e.last_used));
                 }
-            } else if let Some((code, text)) = k.split_once('\t') {
-                self.index
-                    .entry(code.to_string())
-                    .or_default()
-                    .push((text.to_string(), e.count, e.last_used));
+            } else {
+                phrases += 1;
+                if let Some((code, text)) = k.split_once('\t') {
+                    self.index
+                        .entry(code.to_string())
+                        .or_default()
+                        .push((text.to_string(), e.count, e.last_used));
+                }
+            }
+        }
+        self.phrase_count = phrases;
+        self.bigram_count = bigrams;
+    }
+
+    fn remove_from_bucket(
+        map: &mut HashMap<String, Vec<(String, u32, i64)>>,
+        key: &str,
+        text: &str,
+    ) {
+        if let Some(bucket) = map.get_mut(key) {
+            bucket.retain(|(t, _, _)| t != text);
+            if bucket.is_empty() {
+                map.remove(key);
             }
         }
     }
@@ -140,11 +174,25 @@ impl UserDb {
             return;
         }
         let k = Self::key(code, text);
+        if self.deleted_keys.get(&k).is_some_and(|&ts| now_epoch > ts) {
+            self.deleted_keys.remove(&k);
+        }
         let (new_count, new_ts) = {
-            let e = self.entries.entry(k).or_default();
-            e.count = e.count.saturating_add(1);
-            e.last_used = e.last_used.max(now_epoch);
-            (e.count, e.last_used)
+            if let Some(e) = self.entries.get_mut(&k) {
+                e.count = e.count.saturating_add(1);
+                e.last_used = e.last_used.max(now_epoch);
+                (e.count, e.last_used)
+            } else {
+                self.entries.insert(
+                    k,
+                    UserEntry {
+                        count: 1,
+                        last_used: now_epoch.max(0),
+                    },
+                );
+                self.phrase_count += 1;
+                (1, now_epoch.max(0))
+            }
         };
         Self::update_bucket(&mut self.index, code, text, new_count, new_ts);
         self.dirty = true;
@@ -160,18 +208,32 @@ impl UserDb {
         }
         let tail1 = last_n_chars(prev, 1);
         let tail2 = last_n_chars(prev, 2);
-        let tails: Vec<&str> = if tail2 != tail1 && !tail2.is_empty() {
-            vec![tail1, tail2]
+        let (tails, count) = if tail2 != tail1 && !tail2.is_empty() {
+            ([tail1, tail2], 2)
         } else {
-            vec![tail1]
+            ([tail1, ""], 1)
         };
-        for t in tails {
+        for &t in &tails[..count] {
             let k = Self::bigram_key(t, cur);
+            if self.deleted_keys.get(&k).is_some_and(|&ts| now_epoch > ts) {
+                self.deleted_keys.remove(&k);
+            }
             let (new_count, new_ts) = {
-                let e = self.entries.entry(k).or_default();
-                e.count = e.count.saturating_add(1);
-                e.last_used = e.last_used.max(now_epoch);
-                (e.count, e.last_used)
+                if let Some(e) = self.entries.get_mut(&k) {
+                    e.count = e.count.saturating_add(1);
+                    e.last_used = e.last_used.max(now_epoch);
+                    (e.count, e.last_used)
+                } else {
+                    self.entries.insert(
+                        k,
+                        UserEntry {
+                            count: 1,
+                            last_used: now_epoch.max(0),
+                        },
+                    );
+                    self.bigram_count += 1;
+                    (1, now_epoch.max(0))
+                }
             };
             Self::update_bucket(&mut self.bigram_index, t, cur, new_count, new_ts);
         }
@@ -225,24 +287,214 @@ impl UserDb {
         best
     }
 
-    /// Remove a wrongly learned `(code, text)` entry and flush immediately.
-    pub fn forget(&mut self, code: &str, text: &str) -> bool {
-        if code.is_empty() || text.is_empty() {
+    fn now_epoch_sys() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    /// List learned phrases and/or personal bigrams for Settings management UI.
+    pub fn list_entries(&self, query: &str, filter_bigram: Option<bool>) -> Vec<UserDbRow> {
+        let q = query.trim().to_lowercase();
+        let mut rows = Vec::new();
+        for (raw_key, entry) in &self.entries {
+            let (is_bigram, code, text) = if let Some(rest) = raw_key.strip_prefix("@bg\t") {
+                if let Some((prev, next)) = rest.split_once('\t') {
+                    (true, prev.to_string(), next.to_string())
+                } else {
+                    continue;
+                }
+            } else if let Some((c, t)) = raw_key.split_once('\t') {
+                (false, c.to_string(), t.to_string())
+            } else {
+                continue;
+            };
+            if let Some(want_bg) = filter_bigram {
+                if is_bigram != want_bg {
+                    continue;
+                }
+            }
+            if !q.is_empty()
+                && !code.to_lowercase().contains(&q)
+                && !text.to_lowercase().contains(&q)
+            {
+                continue;
+            }
+            rows.push(UserDbRow {
+                raw_key: raw_key.clone(),
+                code,
+                text,
+                count: entry.count,
+                last_used: entry.last_used,
+                is_bigram,
+            });
+        }
+        rows.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| b.last_used.cmp(&a.last_used))
+                .then_with(|| a.code.cmp(&b.code))
+        });
+        rows
+    }
+
+    /// Remove a single learned entry (phrase or bigram) by raw key with a sync-safe tombstone.
+    pub fn remove_key(&mut self, raw_key: &str) -> bool {
+        self.remove_key_at(raw_key, Self::now_epoch_sys())
+    }
+
+    pub fn remove_key_at(&mut self, raw_key: &str, now_epoch: i64) -> bool {
+        if raw_key.is_empty() {
             return false;
         }
-        let k = Self::key(code, text);
-        let removed = self.entries.remove(&k).is_some();
+        let removed = self.entries.remove(raw_key).is_some();
         if removed {
-            if let Some(bucket) = self.index.get_mut(code) {
-                bucket.retain(|(t, _, _)| t != text);
-                if bucket.is_empty() {
-                    self.index.remove(code);
+            if let Some(prev) = self.deleted_keys.get_mut(raw_key) {
+                if now_epoch > *prev {
+                    *prev = now_epoch;
+                }
+            } else {
+                self.deleted_keys.insert(raw_key.to_string(), now_epoch);
+            }
+            if let Some(rest) = raw_key.strip_prefix("@bg\t") {
+                self.bigram_count = self.bigram_count.saturating_sub(1);
+                if let Some((prev_tail, cur_text)) = rest.split_once('\t') {
+                    Self::remove_from_bucket(&mut self.bigram_index, prev_tail, cur_text);
+                }
+            } else {
+                self.phrase_count = self.phrase_count.saturating_sub(1);
+                if let Some((code, text)) = raw_key.split_once('\t') {
+                    Self::remove_from_bucket(&mut self.index, code, text);
                 }
             }
             self.dirty = true;
             let _ = self.flush();
         }
         removed
+    }
+
+    /// Softly demote a learned `(code, text)` entry after a user correction (no immediate disk flush).
+    /// Decrements `count` if `> 1`, or removes it if `count == 1`. Uses a sync-safe tombstone at
+    /// `now_epoch.saturating_sub(1)` when removed so an immediate re-commit at `now_epoch` clears it.
+    pub fn demote_soft(&mut self, code: &str, text: &str, now_epoch: i64) -> bool {
+        if code.is_empty() || text.is_empty() {
+            return false;
+        }
+        let k = Self::key(code, text);
+        let Some(entry) = self.entries.get_mut(&k) else {
+            return false;
+        };
+        if entry.count > 1 {
+            entry.count -= 1;
+            let (c, ts) = (entry.count, entry.last_used);
+            Self::update_bucket(&mut self.index, code, text, c, ts);
+        } else {
+            self.entries.remove(&k);
+            self.phrase_count = self.phrase_count.saturating_sub(1);
+            Self::remove_from_bucket(&mut self.index, code, text);
+            if now_epoch > 0 {
+                let tomb_ts = now_epoch.saturating_sub(1);
+                self.deleted_keys
+                    .entry(k)
+                    .and_modify(|prev| {
+                        if tomb_ts > *prev {
+                            *prev = tomb_ts;
+                        }
+                    })
+                    .or_insert(tomb_ts);
+            }
+        }
+        self.dirty = true;
+        self.pending_writes = self.pending_writes.saturating_add(1);
+        true
+    }
+
+    /// Softly demote a personal bigram transition after a user correction (no immediate disk flush).
+    pub fn demote_bigram_soft(&mut self, prev_commit: &str, cur_text: &str, now_epoch: i64) -> bool {
+        let prev = prev_commit.trim();
+        let cur = cur_text.trim();
+        if prev.is_empty() || cur.is_empty() {
+            return false;
+        }
+        let tail1 = last_n_chars(prev, 1);
+        let tail2 = last_n_chars(prev, 2);
+        let (tails, count) = if tail2 != tail1 && !tail2.is_empty() {
+            ([tail1, tail2], 2)
+        } else {
+            ([tail1, ""], 1)
+        };
+        let mut changed = false;
+        for &t in &tails[..count] {
+            let k = Self::bigram_key(t, cur);
+            let Some(entry) = self.entries.get_mut(&k) else {
+                continue;
+            };
+            changed = true;
+            if entry.count > 1 {
+                entry.count -= 1;
+                let (c, ts) = (entry.count, entry.last_used);
+                Self::update_bucket(&mut self.bigram_index, t, cur, c, ts);
+            } else {
+                self.entries.remove(&k);
+                self.bigram_count = self.bigram_count.saturating_sub(1);
+                Self::remove_from_bucket(&mut self.bigram_index, t, cur);
+                if now_epoch > 0 {
+                    let tomb_ts = now_epoch.saturating_sub(1);
+                    self.deleted_keys
+                        .entry(k)
+                        .and_modify(|prev_ts| {
+                            if tomb_ts > *prev_ts {
+                                *prev_ts = tomb_ts;
+                            }
+                        })
+                        .or_insert(tomb_ts);
+                }
+            }
+        }
+        if changed {
+            self.dirty = true;
+            self.pending_writes = self.pending_writes.saturating_add(1);
+        }
+        changed
+    }
+
+    /// Boost an explicit user correction so it immediately outranks the mistakenly committed candidate.
+    pub fn record_correction(&mut self, code: &str, text: &str, now_epoch: i64) {
+        if code.is_empty() || text.is_empty() {
+            return;
+        }
+        let k = Self::key(code, text);
+        if self.deleted_keys.get(&k).is_some_and(|&ts| now_epoch > ts) {
+            self.deleted_keys.remove(&k);
+        }
+        let (new_count, new_ts) = if let Some(e) = self.entries.get_mut(&k) {
+            e.count = e.count.saturating_add(2);
+            e.last_used = e.last_used.max(now_epoch);
+            (e.count, e.last_used)
+        } else {
+            self.entries.insert(
+                k,
+                UserEntry {
+                    count: 2,
+                    last_used: now_epoch.max(0),
+                },
+            );
+            self.phrase_count += 1;
+            (2, now_epoch.max(0))
+        };
+        Self::update_bucket(&mut self.index, code, text, new_count, new_ts);
+        self.dirty = true;
+        self.pending_writes = self.pending_writes.saturating_add(1);
+    }
+
+    /// Remove a wrongly learned `(code, text)` entry with a sync-safe tombstone and flush immediately.
+    pub fn forget(&mut self, code: &str, text: &str) -> bool {
+        if code.is_empty() || text.is_empty() {
+            return false;
+        }
+        let k = Self::key(code, text);
+        self.remove_key(&k)
     }
 
     /// Return top personal bigram next-word predictions following `prev_commit`.
@@ -288,18 +540,10 @@ impl UserDb {
             .collect()
     }
 
-    /// Return `(phrase_entries, bigram_entries)` counts for settings UI diagnostics.
+    /// Return `(phrase_entries, bigram_entries)` counts for settings UI diagnostics (O(1)).
+    #[inline]
     pub fn stats(&self) -> (usize, usize) {
-        let mut phrases = 0usize;
-        let mut bigrams = 0usize;
-        for k in self.entries.keys() {
-            if k.starts_with("@bg\t") {
-                bigrams += 1;
-            } else {
-                phrases += 1;
-            }
-        }
-        (phrases, bigrams)
+        (self.phrase_count, self.bigram_count)
     }
 
     /// Clear all learned phrase frequencies and personal bigrams, persisting immediately.
@@ -315,8 +559,11 @@ impl UserDb {
     pub fn clear_all_at(&mut self, ts: i64) {
         self.cleared_at = self.cleared_at.max(ts);
         self.entries.clear();
+        self.deleted_keys.clear();
         self.index.clear();
         self.bigram_index.clear();
+        self.phrase_count = 0;
+        self.bigram_count = 0;
         self.dirty = true;
         let _ = self.flush();
     }
@@ -372,18 +619,49 @@ impl UserDb {
             self.cleared_at = effective_clear;
             let before = self.entries.len();
             self.entries.retain(|_, e| e.last_used > effective_clear);
+            self.deleted_keys.retain(|_, &mut ts| ts > effective_clear);
             if self.entries.len() != before {
                 changed = true;
             }
+        }
+        for (k, &ots) in &other.deleted_keys {
+            if ots <= effective_clear {
+                continue;
+            }
+            if let Some(cur) = self.deleted_keys.get_mut(k) {
+                if ots > *cur {
+                    *cur = ots;
+                    changed = true;
+                }
+            } else {
+                self.deleted_keys.insert(k.clone(), ots);
+                changed = true;
+            }
+        }
+        let before_prune = self.entries.len();
+        self.entries.retain(|k, e| {
+            self.deleted_keys
+                .get(k)
+                .is_none_or(|&dt| e.last_used > dt)
+        });
+        if self.entries.len() != before_prune {
+            changed = true;
         }
         for (k, oe) in &other.entries {
             if oe.last_used <= effective_clear {
                 continue;
             }
-            let e = self.entries.entry(k.clone()).or_default();
-            if oe.count > e.count || oe.last_used > e.last_used {
-                e.count = e.count.max(oe.count);
-                e.last_used = e.last_used.max(oe.last_used);
+            if self.deleted_keys.get(k).is_some_and(|&dt| oe.last_used <= dt) {
+                continue;
+            }
+            if let Some(e) = self.entries.get_mut(k) {
+                if oe.count > e.count || oe.last_used > e.last_used {
+                    e.count = e.count.max(oe.count);
+                    e.last_used = e.last_used.max(oe.last_used);
+                    changed = true;
+                }
+            } else if oe.count > 0 || oe.last_used > 0 {
+                self.entries.insert(k.clone(), oe.clone());
                 changed = true;
             }
         }
@@ -530,5 +808,67 @@ mod tests {
         local.merge_from(&cleared_remote);
         assert_eq!(local.cleared_at, 300);
         assert!(local.entries.is_empty());
+    }
+
+    #[test]
+    fn individual_remove_key_tombstone_prevents_resurrection() {
+        let mut local = UserDb::in_memory();
+        local.record("m goi", "唔該", 100);
+        local.record_bigram("去", "食", 100);
+        assert_eq!(local.list_entries("", None).len(), 2);
+        assert_eq!(local.list_entries("", Some(true)).len(), 1);
+        assert_eq!(local.list_entries("m goi", Some(false)).len(), 1);
+        assert_eq!(local.stats(), (1, 1));
+
+        assert!(local.remove_key_at("m goi\t唔該", 200));
+        assert!(!local.entries.contains_key("m goi\t唔該"));
+        assert!(local.entries.contains_key("@bg\t去\t食"));
+        assert_eq!(local.stats(), (0, 1));
+        assert_eq!(local.boost("m goi", "唔該", 200), 0);
+
+        let mut stale = UserDb::in_memory();
+        stale.record("m goi", "唔該", 150);
+        local.merge_from(&stale);
+        assert!(!local.entries.contains_key("m goi\t唔該"));
+        assert_eq!(local.stats(), (0, 1));
+
+        // Re-learning after deletion timestamp clears the tombstone
+        local.record("m goi", "唔該", 250);
+        assert_eq!(local.entries["m goi\t唔該"].count, 1);
+        assert!(!local.deleted_keys.contains_key("m goi\t唔該"));
+        assert_eq!(local.stats(), (1, 1));
+    }
+
+    #[test]
+    fn self_healing_demote_soft_and_record_correction() {
+        let mut db = UserDb::in_memory();
+        db.record("seung heoi", "上虛", 1000);
+        db.record_bigram("我", "上虛", 1000);
+        assert_eq!(db.stats(), (1, 1));
+        assert!(db.boost("seung heoi", "上虛", 1005) > 0);
+
+        // Soft demote count=1 removes entry & bigram without wiping future re-learn at same epoch
+        assert!(db.demote_soft("seung heoi", "上虛", 1005));
+        assert!(db.demote_bigram_soft("我", "上虛", 1005));
+        assert_eq!(db.stats(), (0, 0));
+        assert_eq!(db.boost("seung heoi", "上虛", 1005), 0);
+        assert_eq!(db.bigram_boost("我", "上虛", 1005), 0);
+
+        // Correction boosts count by +2 so it outranks a single commit
+        db.record_correction("seung heoi", "想去", 1005);
+        assert_eq!(db.entries["seung heoi\t想去"].count, 2);
+        let corr_boost = db.boost("seung heoi", "想去", 1005);
+
+        db.record("seung heoi", "上虛", 1005);
+        assert_eq!(db.entries["seung heoi\t上虛"].count, 1);
+        assert!(!db.deleted_keys.contains_key("seung heoi\t上虛"));
+        assert!(corr_boost > db.boost("seung heoi", "上虛", 1005));
+
+        // Soft demote when count > 1 decrements rather than deletes
+        db.record("m goi", "唔該", 1000);
+        db.record("m goi", "唔該", 1001);
+        db.record("m goi", "唔該", 1002);
+        assert!(db.demote_soft("m goi", "唔該", 1005));
+        assert_eq!(db.entries["m goi\t唔該"].count, 2);
     }
 }

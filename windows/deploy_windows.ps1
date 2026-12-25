@@ -12,9 +12,9 @@ New-Item -ItemType Directory -Force -Path $UserDir | Out-Null
 
 # 1. If running elevated and dist DLL exists, hot-swap binaries + re-register COM
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-$InstallDir = "$env:ProgramFiles\JyutIME"
-if ($IsAdmin -and (Test-Path (Join-Path $Dist "jyutime_tsf.dll"))) {
-    & (Join-Path $PSScriptRoot "install_windows.ps1")
+$InstallScript = Join-Path $PSScriptRoot "install_windows.ps1"
+if ($IsAdmin -and (Test-Path $InstallScript) -and (Test-Path (Join-Path $Dist "jyutime_tsf.dll"))) {
+    & $InstallScript
 }
 
 # 2. Bump deploy.stamp so every running app hot-reloads jyutime.dat, config.json, and custom_words.json

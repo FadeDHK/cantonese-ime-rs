@@ -1,34 +1,42 @@
 //! Windows Text Services Framework (TSF) COM processor backed by `ime_core::Engine`.
 
-use crate::guids::IME_CLASS_NAME;
-use crate::keys::{translate_vk, ShiftTapTracker};
+use crate::guids::{GUID_DISPLAY_ATTR_INPUT, IME_CLASS_NAME};
+use crate::keys::{translate_vk, CapsTapTracker, ShiftTapTracker};
 use crate::langbar::{LangBarButton, LangBarShared};
 use crate::ui;
-use ime_core::{ActionResponse, CompiledBundle, Config, Engine, KeyCode, UserDb};
+use ime_core::{ActionResponse, CompiledBundle, Config, Engine, KeyCode, KeyEvent, UserDb};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime};
-use windows::core::{implement, w, AsImpl, IUnknownImpl, Interface, Result, VARIANT};
+use windows::core::{implement, w, AsImpl, IUnknownImpl, Interface, Result, BSTR, GUID, VARIANT};
 use windows::Win32::Foundation::{
-    BOOL, CloseHandle, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    BOOL, CloseHandle, E_FAIL, E_INVALIDARG, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Threading::{
     GetCurrentThreadId, OpenMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZATION_ACCESS_RIGHTS,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, keybd_event, KEYEVENTF_KEYUP, VK_CAPITAL,
+};
 use windows::Win32::UI::TextServices::{
-    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, ITfCompartmentMgr, ITfComposition, ITfCompositionSink,
-    ITfCompositionSink_Impl, ITfContext, ITfContextComposition, ITfDocumentMgr, ITfEditSession,
+    CLSID_TF_CategoryMgr, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, GUID_PROP_ATTRIBUTE,
+    IEnumTfDisplayAttributeInfo, IEnumTfDisplayAttributeInfo_Impl, ITfCategoryMgr,
+    ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
+    ITfContextComposition, ITfDisplayAttributeInfo, ITfDisplayAttributeInfo_Impl,
+    ITfDisplayAttributeProvider, ITfDisplayAttributeProvider_Impl, ITfDocumentMgr, ITfEditSession,
     ITfEditSession_Impl, ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl,
     ITfKeystrokeMgr, ITfLangBarItem, ITfLangBarItemButton, ITfLangBarItemMgr, ITfRange,
     ITfTextInputProcessorEx, ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl,
     ITfThreadMgr, ITfThreadMgrEventSink, ITfThreadMgrEventSink_Impl, TF_AE_NONE, TF_ANCHOR_END,
-    TF_ANCHOR_START, TF_DEFAULT_SELECTION, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE,
-    TF_ES_SYNC, TF_IAS_QUERYONLY, TF_INVALID_COOKIE, TF_SELECTION, TF_SELECTIONSTYLE,
+    TF_ANCHOR_START, TF_ATTR_INPUT, TF_CT_NONE, TF_DA_COLOR, TF_DEFAULT_SELECTION,
+    TF_DISPLAYATTRIBUTE, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
+    TF_IAS_QUERYONLY, TF_INVALID_COOKIE, TF_LS_DOT, TF_SELECTION, TF_SELECTIONSTYLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
@@ -40,6 +48,20 @@ struct ActiveHookCtx {
     hook: HHOOK,
     service_ptr: usize,
     shift_tracker: ShiftTapTracker,
+    caps_tracker: CapsTapTracker,
+    suppress_caps_remaining: u8,
+    suppress_caps_until: Option<Instant>,
+}
+
+static CAPS_SWITCH_ENABLED: AtomicBool = AtomicBool::new(false);
+static INPUT_ATTR_ATOM: OnceLock<u32> = OnceLock::new();
+
+fn get_input_attr_atom() -> u32 {
+    *INPUT_ATTR_ATOM.get_or_init(|| unsafe {
+        CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
+            .and_then(|cat| cat.RegisterGUID(&GUID_DISPLAY_ATTR_INPUT))
+            .unwrap_or(0)
+    })
 }
 
 thread_local! {
@@ -48,11 +70,14 @@ thread_local! {
 
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     const VK_RETURN_CODE: u16 = 0x0D;
+    const VK_CAPITAL_CODE: u16 = 0x14;
     let mut hook_handle = HHOOK::default();
     let mut fired_service: usize = 0;
+    let mut fired_caps_service: usize = 0;
     let mut return_service: usize = 0;
     let mut is_up = false;
     let mut is_repeat = false;
+    let caps_enabled = CAPS_SWITCH_ENABLED.load(Ordering::Relaxed);
 
     THREAD_HOOK.with(|cell| {
         if let Ok(mut slot) = cell.try_borrow_mut() {
@@ -66,12 +91,34 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                     if vk == VK_RETURN_CODE {
                         return_service = ctx.service_ptr;
                     }
+                    let mut suppress_this_caps = false;
+                    if ctx.suppress_caps_remaining > 0 {
+                        let expired = ctx
+                            .suppress_caps_until
+                            .is_none_or(|t| Instant::now() >= t);
+                        if expired {
+                            ctx.suppress_caps_remaining = 0;
+                            ctx.suppress_caps_until = None;
+                        } else if vk == VK_CAPITAL_CODE {
+                            ctx.suppress_caps_remaining -= 1;
+                            if ctx.suppress_caps_remaining == 0 {
+                                ctx.suppress_caps_until = None;
+                            }
+                            suppress_this_caps = true;
+                        }
+                    }
                     if is_up {
                         if ctx.shift_tracker.on_key_up(vk) {
                             fired_service = ctx.service_ptr;
                         }
+                        if caps_enabled && !suppress_this_caps && ctx.caps_tracker.on_key_up(vk) {
+                            fired_caps_service = ctx.service_ptr;
+                        }
                     } else {
                         ctx.shift_tracker.on_key_down(vk, is_repeat);
+                        if caps_enabled && !suppress_this_caps {
+                            ctx.caps_tracker.on_key_down(vk, is_repeat);
+                        }
                     }
                 }
             }
@@ -96,7 +143,23 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
         svc.handle_shift_tap_from_hook();
     }
 
+    if fired_caps_service != 0 {
+        let svc: &JyutTextService_Impl = &*(fired_caps_service as *const JyutTextService_Impl);
+        svc.handle_caps_tap_from_hook();
+    }
+
     CallNextHookEx(hook_handle, code, wparam, lparam)
+}
+
+fn suppress_next_synthetic_caps_events() {
+    THREAD_HOOK.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            if let Some(ref mut ctx) = *slot {
+                ctx.suppress_caps_remaining = 2;
+                ctx.suppress_caps_until = Some(Instant::now() + Duration::from_millis(250));
+            }
+        }
+    });
 }
 
 fn install_thread_hook(service_ptr: usize) {
@@ -111,6 +174,9 @@ fn install_thread_hook(service_ptr: usize) {
                             hook,
                             service_ptr,
                             shift_tracker: ShiftTapTracker::default(),
+                            caps_tracker: CapsTapTracker::default(),
+                            suppress_caps_remaining: 0,
+                            suppress_caps_until: None,
                         });
                     }
                 });
@@ -223,8 +289,7 @@ fn is_own_candidate_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
         if len == 0 {
             return false;
         }
-        let cls = String::from_utf16_lossy(&buf[..len]);
-        cls == IME_CLASS_NAME
+        buf[..len].iter().copied().eq(IME_CLASS_NAME.encode_utf16())
     }
 }
 
@@ -254,12 +319,12 @@ fn foreground_exe_name_for(hwnd: windows::Win32::Foundation::HWND) -> String {
         if !ok {
             return String::new();
         }
-        let full = String::from_utf16_lossy(&buf[..size as usize]);
-        PathBuf::from(full)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_lowercase()
+        let units = &buf[..size as usize];
+        let start = units
+            .iter()
+            .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
+            .map_or(0, |i| i + 1);
+        String::from_utf16_lossy(&units[start..]).to_lowercase()
     }
 }
 
@@ -267,11 +332,14 @@ struct ProcessorState {
     thread_mgr: Option<ITfThreadMgr>,
     client_id: u32,
     sink_cookie: u32,
+    hook_service_ptr: usize,
     composition: Option<ITfComposition>,
     engine: Option<Engine>,
     hinstance: HINSTANCE,
     last_hwnd: isize,
     last_exe: String,
+    exe_dirty: bool,
+    cached_key: Option<(u16, isize, KeyEvent)>,
     last_valid_rect: Option<RECT>,
     user_dir: PathBuf,
     config_mtime: Option<SystemTime>,
@@ -388,7 +456,10 @@ impl ProcessorState {
                 let exe = foreground_exe_name_for(hwnd);
                 if !exe.is_empty() {
                     self.last_hwnd = key;
-                    self.last_exe = exe;
+                    if exe != self.last_exe {
+                        self.last_exe = exe;
+                        self.exe_dirty = true;
+                    }
                     self.last_valid_rect = None;
                 }
             }
@@ -402,7 +473,6 @@ impl ProcessorState {
             .langbar_shared
             .as_ref()
             .is_some_and(|s| s.pending_reload.load(Ordering::Relaxed));
-        let is_composing = self.engine.as_ref().is_some_and(|e| e.is_composing());
         let should_poll_fs = pending_reload
             || (!is_composing
                 && now.duration_since(self.last_fs_check) >= Duration::from_millis(1500));
@@ -429,6 +499,8 @@ impl ProcessorState {
                 if deployed || cfg_mt != self.config_mtime {
                     self.config_mtime = cfg_mt;
                     let _ = eng.reload_config();
+                    CAPS_SWITCH_ENABLED.store(eng.caps_lock_switch_enabled(), Ordering::Relaxed);
+                    self.exe_dirty = true;
                 }
 
                 let cw_mt = file_mtime(&self.user_dir.join("custom_words.json"));
@@ -444,8 +516,9 @@ impl ProcessorState {
                 }
             }
 
-            if !self.last_exe.is_empty() && !eng.is_composing() {
+            if self.exe_dirty && !self.last_exe.is_empty() && !is_composing {
                 eng.set_client_app(&self.last_exe);
+                self.exe_dirty = false;
             }
 
             if self
@@ -472,11 +545,122 @@ impl ProcessorState {
     }
 }
 
+#[implement(ITfDisplayAttributeInfo)]
+struct JyutInputDisplayAttr;
+
+impl ITfDisplayAttributeInfo_Impl for JyutInputDisplayAttr_Impl {
+    fn GetGUID(&self) -> Result<GUID> {
+        Ok(GUID_DISPLAY_ATTR_INPUT)
+    }
+
+    fn GetDescription(&self) -> Result<BSTR> {
+        Ok(BSTR::from("JyutIME Input Preedit"))
+    }
+
+    fn GetAttributeInfo(&self, pda: *mut TF_DISPLAYATTRIBUTE) -> Result<()> {
+        if pda.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        unsafe {
+            *pda = TF_DISPLAYATTRIBUTE {
+                crText: TF_DA_COLOR {
+                    r#type: TF_CT_NONE,
+                    ..Default::default()
+                },
+                crBk: TF_DA_COLOR {
+                    r#type: TF_CT_NONE,
+                    ..Default::default()
+                },
+                lsStyle: TF_LS_DOT,
+                fBoldLine: BOOL(0),
+                crLine: TF_DA_COLOR {
+                    r#type: TF_CT_NONE,
+                    ..Default::default()
+                },
+                bAttr: TF_ATTR_INPUT,
+            };
+        }
+        Ok(())
+    }
+
+    fn SetAttributeInfo(&self, _pda: *const TF_DISPLAYATTRIBUTE) -> Result<()> {
+        Ok(())
+    }
+
+    fn Reset(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[implement(IEnumTfDisplayAttributeInfo)]
+struct JyutDisplayAttrEnum {
+    pos: RefCell<usize>,
+}
+
+impl IEnumTfDisplayAttributeInfo_Impl for JyutDisplayAttrEnum_Impl {
+    fn Clone(&self) -> Result<IEnumTfDisplayAttributeInfo> {
+        let p = self.pos.try_borrow().map(|v| *v).unwrap_or(0);
+        Ok(JyutDisplayAttrEnum {
+            pos: RefCell::new(p),
+        }
+        .into())
+    }
+
+    fn Next(
+        &self,
+        ulcount: u32,
+        rginfo: *mut Option<ITfDisplayAttributeInfo>,
+        pcfetched: *mut u32,
+    ) -> Result<()> {
+        let mut fetched = 0u32;
+        if let Ok(mut pos) = self.pos.try_borrow_mut() {
+            if *pos == 0 && ulcount > 0 && !rginfo.is_null() {
+                unsafe {
+                    *rginfo = Some(JyutInputDisplayAttr.into());
+                }
+                *pos = 1;
+                fetched = 1;
+            }
+        }
+        if !pcfetched.is_null() {
+            unsafe {
+                *pcfetched = fetched;
+            }
+        }
+        if fetched == ulcount {
+            Ok(())
+        } else {
+            Err(windows::Win32::Foundation::S_FALSE.into())
+        }
+    }
+
+    fn Reset(&self) -> Result<()> {
+        if let Ok(mut pos) = self.pos.try_borrow_mut() {
+            *pos = 0;
+        }
+        Ok(())
+    }
+
+    fn Skip(&self, ulcount: u32) -> Result<()> {
+        if let Ok(mut pos) = self.pos.try_borrow_mut() {
+            let next = (*pos).saturating_add(ulcount as usize);
+            *pos = next.min(1);
+            return if next <= 1 {
+                Ok(())
+            } else {
+                Err(windows::Win32::Foundation::S_FALSE.into())
+            };
+        }
+        Ok(())
+    }
+}
+
 #[implement(
     ITfTextInputProcessorEx,
     ITfKeyEventSink,
     ITfThreadMgrEventSink,
-    ITfCompositionSink
+    ITfCompositionSink,
+    ITfDisplayAttributeProvider
 )]
 pub struct JyutTextService {
     state: RefCell<ProcessorState>,
@@ -484,7 +668,15 @@ pub struct JyutTextService {
 
 impl Drop for JyutTextService {
     fn drop(&mut self) {
-        uninstall_thread_hook(0);
+        let hook_ptr = self
+            .state
+            .try_borrow_mut()
+            .ok()
+            .map(|mut st| std::mem::take(&mut st.hook_service_ptr))
+            .unwrap_or(0);
+        if hook_ptr != 0 {
+            uninstall_thread_hook(hook_ptr);
+        }
         crate::win_entry::dll_release();
     }
 }
@@ -497,11 +689,14 @@ impl JyutTextService {
                 thread_mgr: None,
                 client_id: 0,
                 sink_cookie: TF_INVALID_COOKIE,
+                hook_service_ptr: 0,
                 composition: None,
                 engine: None,
                 hinstance,
                 last_hwnd: 0,
                 last_exe: String::new(),
+                exe_dirty: false,
+                cached_key: None,
                 last_valid_rect: None,
                 user_dir: get_appdata_dir(),
                 config_mtime: None,
@@ -533,6 +728,7 @@ impl JyutTextService {
         };
         let user_dir = get_appdata_dir();
         let cfg = Config::load_or_default(&user_dir.join("config.json"));
+        CAPS_SWITCH_ENABLED.store(cfg.caps_lock_switch, Ordering::Relaxed);
         let udb = UserDb::load_or_create(user_dir.join("userdb.json"));
         Some(Engine::new(bundle, cfg, udb).with_user_dir(user_dir))
     }
@@ -667,6 +863,75 @@ impl JyutTextService_Impl {
         let Some(r) = resp else {
             return;
         };
+        let mut live_rect: Option<RECT> = None;
+        if let Some(ref tm) = tm {
+            set_open_close_compartment(tm, tid, !r.state.ascii_mode);
+            if let Some(ctx) = focused_context(tm) {
+                if r.commit_text.is_some() || r.state.page_candidates.is_empty() {
+                    let sink: ITfCompositionSink = self.to_interface();
+                    self.apply_response(&ctx, &r, sink);
+                }
+                live_rect = query_caret_rect(&ctx, tid);
+            } else {
+                ui::hide_window();
+            }
+        }
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.sync_langbar_ascii(r.state.ascii_mode);
+            if let Some(rc) = live_rect {
+                st.last_valid_rect = Some(rc);
+            }
+        }
+        let anchor = live_rect
+            .or(cached_rect)
+            .unwrap_or_else(fallback_caret_rect);
+        let toast_y = if anchor.top > 48 {
+            anchor.top - 36
+        } else {
+            anchor.bottom + 4
+        };
+        ui::show_mode_toast(hinst, r.state.ascii_mode, anchor.left + 4, toast_y);
+    }
+
+    fn handle_caps_tap_from_hook(&self) {
+        let (hinst, tm, tid, resp, cached_rect) = {
+            let Ok(mut st) = self.state.try_borrow_mut() else {
+                return;
+            };
+            st.sync_foreground_app();
+            let h = st.hinstance;
+            let tm = st.thread_mgr.clone();
+            let tid = st.client_id;
+            let rect = st.last_valid_rect;
+            let r = st.engine.as_mut().and_then(|e| {
+                if !e.caps_lock_switch_enabled() {
+                    return None;
+                }
+                let prev = e.state().ascii_mode;
+                let was_shift = e.config.shift_switch;
+                e.config.shift_switch = true;
+                let resp = e.handle_shift_tap();
+                e.config.shift_switch = was_shift;
+                if resp.state.ascii_mode == prev && resp.commit_text.is_none() {
+                    None
+                } else {
+                    Some(resp)
+                }
+            });
+            (h, tm, tid, r, rect)
+        };
+        let Some(r) = resp else {
+            return;
+        };
+        // Restore CapsLock toggle state back off if the short tap turned LED ON.
+        // Suppress the exact synthetic down+up pair in the thread hook with a short deadline.
+        unsafe {
+            if (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 {
+                suppress_next_synthetic_caps_events();
+                keybd_event(VK_CAPITAL.0 as u8, 0, Default::default(), 0);
+                keybd_event(VK_CAPITAL.0 as u8, 0, KEYEVENTF_KEYUP, 0);
+            }
+        }
         let mut live_rect: Option<RECT> = None;
         if let Some(ref tm) = tm {
             set_open_close_compartment(tm, tid, !r.state.ascii_mode);
@@ -855,12 +1120,16 @@ impl ITfTextInputProcessor_Impl for JyutTextService_Impl {
         let _ = ui::ensure_window(hinst);
         ui::set_service_ptr(svc_ptr);
         install_thread_hook(svc_ptr);
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.hook_service_ptr = svc_ptr;
+        }
         Ok(())
     }
 
     fn Deactivate(&self) -> Result<()> {
         trace_log("Deactivate");
-        uninstall_thread_hook(self as *const JyutTextService_Impl as usize);
+        let svc_ptr = self as *const JyutTextService_Impl as usize;
+        uninstall_thread_hook(svc_ptr);
         ui::set_service_ptr(0);
         ui::destroy_window();
         let (tm, tid, cookie, lb_item) = {
@@ -870,10 +1139,13 @@ impl ITfTextInputProcessor_Impl for JyutTextService_Impl {
             if let Some(eng) = st.engine.as_mut() {
                 eng.flush();
             }
+            st.hook_service_ptr = 0;
             st.composition = None;
             st.engine = None;
             st.last_hwnd = 0;
             st.last_exe.clear();
+            st.exe_dirty = false;
+            st.cached_key = None;
             st.langbar_btn = None;
             st.langbar_shared = None;
             st.pending_dismiss_return = false;
@@ -928,12 +1200,16 @@ impl ITfKeyEventSink_Impl for JyutTextService_Impl {
     ) -> Result<BOOL> {
         let vk = wparam.0 as u16;
         let Some(ev) = translate_vk(vk, lparam.0) else {
+            if let Ok(mut st) = self.state.try_borrow_mut() {
+                st.cached_key = None;
+            }
             return Ok(BOOL(0));
         };
         let (would_eat, should_hide) = {
             let Ok(mut st) = self.state.try_borrow_mut() else {
                 return Ok(BOOL(0));
             };
+            st.cached_key = Some((vk, lparam.0, ev.clone()));
             st.sync_foreground_app();
             let (ret_action, eat, hide) = {
                 let Some(eng) = st.engine.as_mut() else {
@@ -999,10 +1275,16 @@ impl ITfKeyEventSink_Impl for JyutTextService_Impl {
         lparam: LPARAM,
     ) -> Result<BOOL> {
         let vk = wparam.0 as u16;
-        let Some(ev) = translate_vk(vk, lparam.0) else {
+        let cached = self
+            .state
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut st| st.cached_key.take())
+            .and_then(|(cvk, clp, ev)| (cvk == vk && clp == lparam.0).then_some(ev));
+        let Some(ev) = cached.or_else(|| translate_vk(vk, lparam.0)) else {
             return Ok(BOOL(0));
         };
-        let (dismiss_only, resp) = {
+        let (dismiss_only, resp, badge_toast) = {
             let Ok(mut st) = self.state.try_borrow_mut() else {
                 return Ok(BOOL(0));
             };
@@ -1021,19 +1303,30 @@ impl ITfKeyEventSink_Impl for JyutTextService_Impl {
                     return Ok(BOOL(0));
                 };
                 let _ = eng.reset();
-                (true, None)
+                (true, None, None)
             } else {
-                let (r, flushed) = {
+                let (r, flushed, badge) = {
+                    let h = st.hinstance;
+                    let rect = st.last_valid_rect;
                     let Some(eng) = st.engine.as_mut() else {
                         return Ok(BOOL(0));
                     };
+                    let prev_punct = eng.config.full_width_punct;
+                    let prev_simp = eng.config.simplified_chinese;
                     let r = eng.process_key(ev);
-                    (r, eng.take_userdb_flushed())
+                    let badge = if r.state.full_width_punct != prev_punct {
+                        Some((h, rect, if r.state.full_width_punct { "全" } else { "半" }, r.state.full_width_punct))
+                    } else if r.state.simplified_chinese != prev_simp {
+                        Some((h, rect, if r.state.simplified_chinese { "簡" } else { "繁" }, r.state.simplified_chinese))
+                    } else {
+                        None
+                    };
+                    (r, eng.take_userdb_flushed(), badge)
                 };
                 if flushed {
                     st.userdb_mtime = file_mtime(&st.user_dir.join("userdb.json"));
                 }
-                (false, Some(r))
+                (false, Some(r), badge)
             }
         };
         if dismiss_only {
@@ -1043,6 +1336,24 @@ impl ITfKeyEventSink_Impl for JyutTextService_Impl {
         let Some(resp) = resp else {
             return Ok(BOOL(0));
         };
+        if let Some((hinst, cached_rect, label, accent)) = badge_toast {
+            let anchor = pic
+                .and_then(|ctx| {
+                    let tid = self.state.try_borrow().ok()?.client_id;
+                    query_caret_rect(ctx, tid)
+                })
+                .or(cached_rect)
+                .unwrap_or_else(fallback_caret_rect);
+            let toast_y = if anchor.top > 48 {
+                anchor.top - 36
+            } else {
+                anchor.bottom + 4
+            };
+            ui::show_badge_toast(hinst, label, accent, anchor.left + 4, toast_y);
+            if resp.state.page_candidates.is_empty() && resp.state.preedit.is_empty() {
+                return Ok(BOOL(resp.handled as i32));
+            }
+        }
         if let Some(ctx) = pic {
             let sink: ITfCompositionSink = self.to_interface();
             self.apply_response(ctx, &resp, sink);
@@ -1090,6 +1401,7 @@ impl ITfThreadMgrEventSink_Impl for JyutTextService_Impl {
         _pdimprevfocus: Option<&ITfDocumentMgr>,
     ) -> Result<()> {
         if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.cached_key = None;
             st.pending_dismiss_return = false;
             st.eat_return_up = false;
             if let Some(eng) = st.engine.as_mut() {
@@ -1106,6 +1418,28 @@ impl ITfThreadMgrEventSink_Impl for JyutTextService_Impl {
     }
     fn OnPopContext(&self, _pic: Option<&ITfContext>) -> Result<()> {
         Ok(())
+    }
+}
+
+impl ITfDisplayAttributeProvider_Impl for JyutTextService_Impl {
+    fn EnumDisplayAttributeInfo(&self) -> Result<IEnumTfDisplayAttributeInfo> {
+        Ok(JyutDisplayAttrEnum {
+            pos: RefCell::new(0),
+        }
+        .into())
+    }
+
+    fn GetDisplayAttributeInfo(&self, guid: *const GUID) -> Result<ITfDisplayAttributeInfo> {
+        if guid.is_null() {
+            return Err(E_INVALIDARG.into());
+        }
+        unsafe {
+            if *guid == GUID_DISPLAY_ATTR_INPUT {
+                Ok(JyutInputDisplayAttr.into())
+            } else {
+                Err(E_FAIL.into())
+            }
+        }
     }
 }
 
@@ -1214,6 +1548,17 @@ struct CompositionEditSession {
     out_rect: RefCell<RECT>,
 }
 
+unsafe fn apply_input_display_attr(context: &ITfContext, ec: u32, range: &ITfRange) {
+    let atom = get_input_attr_atom();
+    if atom == 0 {
+        return;
+    }
+    if let Ok(prop) = context.GetProperty(&GUID_PROP_ATTRIBUTE) {
+        let val = VARIANT::from(atom as i32);
+        let _ = prop.SetValue(ec, range, &val);
+    }
+}
+
 unsafe fn move_caret_to_offset(context: &ITfContext, ec: u32, range: &ITfRange, utf16_offset: i32) {
     if let Ok(caret) = range.Clone() {
         let _ = caret.Collapse(ec, TF_ANCHOR_START);
@@ -1266,6 +1611,26 @@ unsafe fn capture_range_rect(
     }
 }
 
+fn with_utf16_slice<R>(s: &str, f: impl FnOnce(&[u16]) -> R) -> R {
+    let mut stack = [0u16; 128];
+    let mut len = 0usize;
+    let mut overflow = false;
+    for unit in s.encode_utf16() {
+        if len >= stack.len() {
+            overflow = true;
+            break;
+        }
+        stack[len] = unit;
+        len += 1;
+    }
+    if !overflow {
+        f(&stack[..len])
+    } else {
+        let heap: Vec<u16> = s.encode_utf16().collect();
+        f(&heap)
+    }
+}
+
 impl ITfEditSession_Impl for CompositionEditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
         unsafe {
@@ -1273,34 +1638,35 @@ impl ITfEditSession_Impl for CompositionEditSession_Impl {
 
             // Commit text (update range, end composition BEFORE advancing caret so Chrome doesn't re-enter)
             if let Some(ref commit) = self.commit_text {
-                let w: Vec<u16> = commit.encode_utf16().collect();
-                let mut committed_ok = false;
-                if let Some(comp) = active.take() {
-                    if let Ok(range) = comp.GetRange() {
-                        if range.SetText(ec, 0, &w).is_ok() {
-                            committed_ok = true;
-                            let _ = comp.EndComposition(ec);
-                            move_caret_to_end(&self.context, ec, &range);
-                            capture_range_rect(&self.context, ec, &range, &self.out_rect);
+                with_utf16_slice(commit, |w| {
+                    let mut committed_ok = false;
+                    if let Some(comp) = active.take() {
+                        if let Ok(range) = comp.GetRange() {
+                            if range.SetText(ec, 0, w).is_ok() {
+                                committed_ok = true;
+                                let _ = comp.EndComposition(ec);
+                                move_caret_to_end(&self.context, ec, &range);
+                                capture_range_rect(&self.context, ec, &range, &self.out_rect);
+                            } else {
+                                let _ = comp.EndComposition(ec);
+                            }
                         } else {
                             let _ = comp.EndComposition(ec);
                         }
-                    } else {
-                        let _ = comp.EndComposition(ec);
                     }
-                }
-                if !committed_ok {
-                    if let Ok(ias) = self.context.cast::<ITfInsertAtSelection>() {
-                        if let Ok(range) = ias.InsertTextAtSelection(
-                            ec,
-                            windows::Win32::UI::TextServices::INSERT_TEXT_AT_SELECTION_FLAGS(0),
-                            &w,
-                        ) {
-                            move_caret_to_end(&self.context, ec, &range);
-                            capture_range_rect(&self.context, ec, &range, &self.out_rect);
+                    if !committed_ok {
+                        if let Ok(ias) = self.context.cast::<ITfInsertAtSelection>() {
+                            if let Ok(range) = ias.InsertTextAtSelection(
+                                ec,
+                                windows::Win32::UI::TextServices::INSERT_TEXT_AT_SELECTION_FLAGS(0),
+                                w,
+                            ) {
+                                move_caret_to_end(&self.context, ec, &range);
+                                capture_range_rect(&self.context, ec, &range, &self.out_rect);
+                            }
                         }
                     }
-                }
+                });
             }
 
             // Update or close inline preedit composition
@@ -1315,39 +1681,42 @@ impl ITfEditSession_Impl for CompositionEditSession_Impl {
                     }
                 }
             } else {
-                let w: Vec<u16> = self.preedit.encode_utf16().collect();
-                let mut updated = false;
-                if let Some(ref comp) = active {
-                    if let Ok(range) = comp.GetRange() {
-                        if range.SetText(ec, 0, &w).is_ok() {
-                            capture_range_rect(&self.context, ec, &range, &self.out_rect);
-                            move_caret_to_offset(&self.context, ec, &range, self.cursor_utf16);
-                            updated = true;
+                with_utf16_slice(&self.preedit, |w| {
+                    let mut updated = false;
+                    if let Some(ref comp) = active {
+                        if let Ok(range) = comp.GetRange() {
+                            if range.SetText(ec, 0, w).is_ok() {
+                                apply_input_display_attr(&self.context, ec, &range);
+                                capture_range_rect(&self.context, ec, &range, &self.out_rect);
+                                move_caret_to_offset(&self.context, ec, &range, self.cursor_utf16);
+                                updated = true;
+                            }
+                        }
+                        if !updated {
+                            let _ = comp.EndComposition(ec);
+                            active = None;
                         }
                     }
-                    if !updated {
-                        let _ = comp.EndComposition(ec);
-                        active = None;
-                    }
-                }
-                if active.is_none() {
-                    if let (Ok(ctx_comp), Ok(ias)) = (
-                        self.context.cast::<ITfContextComposition>(),
-                        self.context.cast::<ITfInsertAtSelection>(),
-                    ) {
-                        if let Ok(range) = ias.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[]) {
-                            if let Ok(comp) = ctx_comp.StartComposition(ec, &range, &self.sink) {
-                                if let Ok(crange) = comp.GetRange() {
-                                    if crange.SetText(ec, 0, &w).is_ok() {
-                                        capture_range_rect(&self.context, ec, &crange, &self.out_rect);
-                                        move_caret_to_offset(&self.context, ec, &crange, self.cursor_utf16);
+                    if active.is_none() {
+                        if let (Ok(ctx_comp), Ok(ias)) = (
+                            self.context.cast::<ITfContextComposition>(),
+                            self.context.cast::<ITfInsertAtSelection>(),
+                        ) {
+                            if let Ok(range) = ias.InsertTextAtSelection(ec, TF_IAS_QUERYONLY, &[]) {
+                                if let Ok(comp) = ctx_comp.StartComposition(ec, &range, &self.sink) {
+                                    if let Ok(crange) = comp.GetRange() {
+                                        if crange.SetText(ec, 0, w).is_ok() {
+                                            apply_input_display_attr(&self.context, ec, &crange);
+                                            capture_range_rect(&self.context, ec, &crange, &self.out_rect);
+                                            move_caret_to_offset(&self.context, ec, &crange, self.cursor_utf16);
+                                        }
                                     }
+                                    active = Some(comp);
                                 }
-                                active = Some(comp);
                             }
                         }
                     }
-                }
+                });
             }
 
             if let Ok(mut slot) = self.out_comp.try_borrow_mut() {
@@ -1355,5 +1724,27 @@ impl ITfEditSession_Impl for CompositionEditSession_Impl {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_utf16_slice;
+
+    #[test]
+    fn with_utf16_slice_matches_vec_for_stack_and_heap_paths() {
+        for sample in [
+            "",
+            "seungheui",
+            "我想去食飯😀",
+            &"粵".repeat(128),
+            &"粵".repeat(200),
+            &"😀".repeat(80),
+        ] {
+            let expected: Vec<u16> = sample.encode_utf16().collect();
+            with_utf16_slice(sample, |got| {
+                assert_eq!(got, expected.as_slice());
+            });
+        }
     }
 }

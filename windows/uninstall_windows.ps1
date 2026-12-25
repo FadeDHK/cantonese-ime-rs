@@ -2,6 +2,7 @@
 $ErrorActionPreference = "Stop"
 Get-Process -Name "jyutime-tray" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 Get-Process -Name "jyutime-settings" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "JyutIME" -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "JyutIME" -ErrorAction SilentlyContinue
 $InstallDir = "$env:ProgramFiles\JyutIME"
 $Dll = "$InstallDir\jyutime_tsf.dll"

@@ -15,7 +15,33 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(20))
+            .build()
+    })
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
 
 const TOKEN_FILE: &str = "gdrive_token.json";
 const LAST_SYNC_FILE: &str = "last_sync.txt";
@@ -306,7 +332,8 @@ pub fn login_with_loopback(
     };
 
     if let Some(err) = params.get("error") {
-        send_html(&mut stream, &format!("<h2>授權已取消</h2><p>{err}</p>"));
+        let escaped = escape_html(err);
+        send_html(&mut stream, &format!("<h2>授權已取消</h2><p>{escaped}</p>"));
         return Err(format!("Google 授權失敗：{err}"));
     }
     if params.get("state").map(|s| s.as_str()) != Some(state.as_str()) {
@@ -334,7 +361,8 @@ pub fn login_with_loopback(
         form.push(("client_secret", sec));
     }
 
-    let resp_json: serde_json::Value = ureq::post("https://oauth2.googleapis.com/token")
+    let resp_json: serde_json::Value = http_agent()
+        .post("https://oauth2.googleapis.com/token")
         .timeout(Duration::from_secs(20))
         .send_form(&form)
         .map_err(|e| format!("交換 Google 權杖失敗：{e}"))?
@@ -360,7 +388,8 @@ pub fn login_with_loopback(
 }
 
 fn fetch_user_email(access_token: &str) -> Result<String, String> {
-    let val: serde_json::Value = ureq::get("https://www.googleapis.com/oauth2/v2/userinfo")
+    let val: serde_json::Value = http_agent()
+        .get("https://www.googleapis.com/oauth2/v2/userinfo")
         .set("Authorization", &format!("Bearer {access_token}"))
         .timeout(Duration::from_secs(15))
         .call()
@@ -375,6 +404,7 @@ fn fetch_user_email(access_token: &str) -> Result<String, String> {
 
 enum DriveErr {
     Unauthorized(String),
+    NotFound(String),
     Other(String),
 }
 
@@ -384,13 +414,16 @@ impl DriveErr {
             ureq::Error::Status(401, _) => {
                 Self::Unauthorized(format!("{prefix}：HTTP 401 未授權"))
             }
+            ureq::Error::Status(404, _) => {
+                Self::NotFound(format!("{prefix}：HTTP 404 找不到檔案"))
+            }
             other => Self::Other(format!("{prefix}：{other}")),
         }
     }
 
     fn into_message(self) -> String {
         match self {
-            Self::Unauthorized(m) | Self::Other(m) => m,
+            Self::Unauthorized(m) | Self::NotFound(m) | Self::Other(m) => m,
         }
     }
 }
@@ -417,7 +450,8 @@ fn ensure_valid_token(
     if let Some(sec) = client_secret.map(str::trim).filter(|s| !s.is_empty()) {
         form.push(("client_secret", sec));
     }
-    let resp = match ureq::post("https://oauth2.googleapis.com/token")
+    let resp = match http_agent()
+        .post("https://oauth2.googleapis.com/token")
         .timeout(Duration::from_secs(20))
         .send_form(&form)
     {
@@ -591,17 +625,15 @@ fn sync_via_gdrive_snapshot(
     mut userdb: UserDb,
     mut custom_words: CustomWords,
 ) -> Result<SyncIoOutcome, DriveErr> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(20))
-        .build();
-    let files = list_app_files(&agent, access_token)?;
+    let agent = http_agent();
+    let files = list_app_files(agent, access_token)?;
 
     // UserDB (frequencies + personal bigrams)
     let mut merged_userdb = 0usize;
-    let udb_id = files.get(REMOTE_USERDB).map(|s| s.as_str());
+    let mut udb_id = files.get(REMOTE_USERDB).map(|s| s.as_str());
     let mut remote_udb_raw: Option<String> = None;
     if let Some(id) = udb_id {
-        match download_app_file(&agent, access_token, id) {
+        match download_app_file(agent, access_token, id) {
             Ok(raw) => {
                 if let Ok(remote) = serde_json::from_str::<UserDb>(&raw) {
                     userdb.merge_from(&remote);
@@ -609,37 +641,41 @@ fn sync_via_gdrive_snapshot(
                 }
                 remote_udb_raw = Some(raw);
             }
-            Err(e @ DriveErr::Unauthorized(_)) => return Err(e),
-            Err(_) => {}
+            Err(DriveErr::NotFound(_)) => {
+                udb_id = None;
+            }
+            Err(e) => return Err(e),
         }
     }
     let udb_json = serde_json::to_string(&userdb)
         .map_err(|e| DriveErr::Other(format!("序列化詞頻失敗：{e}")))?;
     let mut uploaded = 0usize;
     if remote_udb_raw.as_deref() != Some(udb_json.as_str()) {
-        upload_app_file(&agent, access_token, REMOTE_USERDB, &udb_json, udb_id)?;
+        upload_app_file(agent, access_token, REMOTE_USERDB, &udb_json, udb_id)?;
         uploaded += 1;
     }
 
     // Custom words (LWW with tombstone)
-    let cw_id = files.get(REMOTE_CUSTOM).map(|s| s.as_str());
+    let mut cw_id = files.get(REMOTE_CUSTOM).map(|s| s.as_str());
     let mut remote_cw_raw: Option<String> = None;
     if let Some(id) = cw_id {
-        match download_app_file(&agent, access_token, id) {
+        match download_app_file(agent, access_token, id) {
             Ok(raw) => {
                 if let Ok(remote) = serde_json::from_str::<CustomWords>(&raw) {
                     custom_words.merge_from(&remote);
                 }
                 remote_cw_raw = Some(raw);
             }
-            Err(e @ DriveErr::Unauthorized(_)) => return Err(e),
-            Err(_) => {}
+            Err(DriveErr::NotFound(_)) => {
+                cw_id = None;
+            }
+            Err(e) => return Err(e),
         }
     }
     let cw_json = serde_json::to_string_pretty(&custom_words)
         .map_err(|e| DriveErr::Other(format!("序列化自訂詞條失敗：{e}")))?;
     if remote_cw_raw.as_deref() != Some(cw_json.as_str()) {
-        upload_app_file(&agent, access_token, REMOTE_CUSTOM, &cw_json, cw_id)?;
+        upload_app_file(agent, access_token, REMOTE_CUSTOM, &cw_json, cw_id)?;
         uploaded += 1;
     }
 
@@ -647,10 +683,10 @@ fn sync_via_gdrive_snapshot(
     let mut local_cfg = config.clone();
     let mut prefs_updated = false;
     let mut synced_prefs: Option<SyncedPrefs> = None;
-    let prefs_id = files.get(REMOTE_PREFS).map(|s| s.as_str());
+    let mut prefs_id = files.get(REMOTE_PREFS).map(|s| s.as_str());
     let mut remote_prefs_raw: Option<String> = None;
     if let Some(id) = prefs_id {
-        match download_app_file(&agent, access_token, id) {
+        match download_app_file(agent, access_token, id) {
             Ok(raw) => {
                 if let Ok(remote) = serde_json::from_str::<SyncedPrefs>(&raw) {
                     if local_cfg.apply_synced_prefs(&remote) {
@@ -660,14 +696,16 @@ fn sync_via_gdrive_snapshot(
                 }
                 remote_prefs_raw = Some(raw);
             }
-            Err(e @ DriveErr::Unauthorized(_)) => return Err(e),
-            Err(_) => {}
+            Err(DriveErr::NotFound(_)) => {
+                prefs_id = None;
+            }
+            Err(e) => return Err(e),
         }
     }
     let prefs_json = serde_json::to_string_pretty(&local_cfg.to_synced_prefs())
         .map_err(|e| DriveErr::Other(format!("序列化偏好設定失敗：{e}")))?;
     if remote_prefs_raw.as_deref() != Some(prefs_json.as_str()) {
-        upload_app_file(&agent, access_token, REMOTE_PREFS, &prefs_json, prefs_id)?;
+        upload_app_file(agent, access_token, REMOTE_PREFS, &prefs_json, prefs_id)?;
         uploaded += 1;
     }
 
@@ -800,9 +838,11 @@ mod tests {
         fs::create_dir_all(&user_dir).unwrap();
         fs::create_dir_all(&sync_dir).unwrap();
 
-        let mut cfg = Config::default();
-        cfg.sync_dir = Some(sync_dir.clone());
-        cfg.device_id = "win-test".to_string();
+        let cfg = Config {
+            sync_dir: Some(sync_dir.clone()),
+            device_id: "win-test".to_string(),
+            ..Default::default()
+        };
         cfg.save_to(&user_dir.join("config.json")).unwrap();
 
         let mut local_udb = UserDb::load_or_create(user_dir.join("userdb.json"));
@@ -845,9 +885,11 @@ mod tests {
         fs::create_dir_all(&user_dir).unwrap();
         fs::create_dir_all(&sync_dir).unwrap();
 
-        let mut cfg = Config::default();
-        cfg.sync_dir = Some(sync_dir.clone());
-        cfg.device_id = "win-clear".to_string();
+        let cfg = Config {
+            sync_dir: Some(sync_dir.clone()),
+            device_id: "win-clear".to_string(),
+            ..Default::default()
+        };
         cfg.save_to(&user_dir.join("config.json")).unwrap();
 
         let mut remote_udb = UserDb::in_memory();

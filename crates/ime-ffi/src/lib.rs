@@ -6,24 +6,38 @@ use ime_core::{
 };
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 pub struct JyutEngine {
     inner: Mutex<Engine>,
 }
 
-fn cstr_to_string(ptr: *const c_char) -> Option<String> {
+fn lock_guard(engine: &JyutEngine) -> MutexGuard<'_, Engine> {
+    engine.inner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn cstr_as_str<'a>(ptr: *const c_char) -> Option<&'a str> {
     if ptr.is_null() {
         return None;
     }
-    unsafe { CStr::from_ptr(ptr).to_str().ok().map(|s| s.to_string()) }
+    unsafe { CStr::from_ptr(ptr).to_str().ok() }
+}
+
+fn string_into_cstr(json: String) -> *mut c_char {
+    match CString::new(json) {
+        Ok(cs) => cs.into_raw(),
+        Err(e) => {
+            let cleaned: Vec<u8> = e.into_vec().into_iter().filter(|&b| b != 0).collect();
+            unsafe { CString::from_vec_unchecked(cleaned) }.into_raw()
+        }
+    }
 }
 
 fn response_to_cstr(resp: &ActionResponse) -> *mut c_char {
     let json = serde_json::to_string(resp)
         .unwrap_or_else(|_| r#"{"handled":false,"commit_text":null,"state":{"preedit":"","cursor_pos":0,"page_candidates":[],"highlighted_index":0,"page_no":0,"total_pages":0,"has_prev_page":false,"has_next_page":false,"ascii_mode":false,"is_prediction":false,"emoji_enabled":true,"prediction_enabled":true,"hk_variants_enabled":true,"candidate_layout":"horizontal","font_size":16}}"#.to_string());
-    CString::new(json).unwrap().into_raw()
+    string_into_cstr(json)
 }
 
 /// Create a new `JyutEngine` loading `data_path` (`jyutime.dat`) and persisting
@@ -33,13 +47,13 @@ pub extern "C" fn jyutime_create(
     data_path: *const c_char,
     user_dir: *const c_char,
 ) -> *mut JyutEngine {
-    let Some(dp) = cstr_to_string(data_path) else {
+    let Some(dp) = cstr_as_str(data_path) else {
         return std::ptr::null_mut();
     };
-    let Ok(bundle) = CompiledBundle::load_from_file(&PathBuf::from(dp)) else {
+    let Ok(bundle) = CompiledBundle::load_from_file(Path::new(dp)) else {
         return std::ptr::null_mut();
     };
-    let ud = cstr_to_string(user_dir).map(PathBuf::from);
+    let ud = cstr_as_str(user_dir).map(PathBuf::from);
     let (config, userdb) = if let Some(ref dir) = ud {
         let cfg = Config::load_or_default(&dir.join("config.json"));
         let udb = UserDb::load_or_create(dir.join("userdb.json"));
@@ -70,10 +84,9 @@ pub extern "C" fn jyutime_set_client_app(engine: *mut JyutEngine, app_id: *const
     if engine.is_null() {
         return;
     }
-    let id = cstr_to_string(app_id).unwrap_or_default();
-    if let Ok(mut guard) = unsafe { (*engine).inner.lock() } {
-        guard.set_client_app(&id);
-    }
+    let id = cstr_as_str(app_id).unwrap_or("");
+    let mut guard = unsafe { lock_guard(&*engine) };
+    guard.set_client_app(id);
 }
 
 /// Keycode constants shared with Swift (`macOS`):
@@ -92,7 +105,7 @@ pub extern "C" fn jyutime_process_key(
         return std::ptr::null_mut();
     }
     let code = match keycode {
-        0 => cstr_to_string(ch_utf8)
+        0 => cstr_as_str(ch_utf8)
             .and_then(|s| s.chars().next())
             .map(KeyCode::Char)
             .unwrap_or(KeyCode::Unknown),
@@ -118,8 +131,8 @@ pub extern "C" fn jyutime_process_key(
         alt: (modifiers & 4) != 0,
         super_key: (modifiers & 8) != 0,
     };
-    let resp = unsafe {
-        let mut guard = (*engine).inner.lock().unwrap();
+    let resp = {
+        let mut guard = unsafe { lock_guard(&*engine) };
         guard.process_key(KeyEvent {
             code,
             modifiers: mods,
@@ -150,8 +163,8 @@ pub extern "C" fn jyutime_get_state(engine: *mut JyutEngine) -> *mut c_char {
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let resp = unsafe {
-        let guard = (*engine).inner.lock().unwrap();
+    let resp = {
+        let guard = unsafe { lock_guard(&*engine) };
         ActionResponse {
             handled: false,
             commit_text: None,
@@ -167,8 +180,8 @@ pub extern "C" fn jyutime_commit_raw(engine: *mut JyutEngine) -> *mut c_char {
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let resp = unsafe {
-        let mut guard = (*engine).inner.lock().unwrap();
+    let resp = {
+        let mut guard = unsafe { lock_guard(&*engine) };
         guard.commit_raw()
     };
     response_to_cstr(&resp)
@@ -180,9 +193,8 @@ pub extern "C" fn jyutime_flush(engine: *mut JyutEngine) {
     if engine.is_null() {
         return;
     }
-    if let Ok(mut guard) = unsafe { (*engine).inner.lock() } {
-        guard.flush();
-    }
+    let mut guard = unsafe { lock_guard(&*engine) };
+    guard.flush();
 }
 
 /// Reload `config.json` from `user_dir` live without restarting the IME.
@@ -191,8 +203,8 @@ pub extern "C" fn jyutime_reload_config(engine: *mut JyutEngine) -> *mut c_char 
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let resp = unsafe {
-        let mut guard = (*engine).inner.lock().unwrap();
+    let resp = {
+        let mut guard = unsafe { lock_guard(&*engine) };
         guard.reload_config()
     };
     response_to_cstr(&resp)
@@ -204,8 +216,8 @@ pub extern "C" fn jyutime_reload_custom_words(engine: *mut JyutEngine) -> *mut c
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let resp = unsafe {
-        let mut guard = (*engine).inner.lock().unwrap();
+    let resp = {
+        let mut guard = unsafe { lock_guard(&*engine) };
         guard.reload_custom_words()
     };
     response_to_cstr(&resp)
@@ -213,7 +225,7 @@ pub extern "C" fn jyutime_reload_custom_words(engine: *mut JyutEngine) -> *mut c
 
 fn json_to_cstr<T: serde::Serialize>(val: &T) -> *mut c_char {
     let s = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string());
-    CString::new(s).unwrap().into_raw()
+    string_into_cstr(s)
 }
 
 /// Sync user frequencies, personal bigrams, custom words, and preferences.
@@ -224,16 +236,15 @@ pub extern "C" fn jyutime_sync_all(engine: *mut JyutEngine) -> *mut c_char {
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let (ud, cfg, udb, cw) = unsafe {
-        let mut guard = (*engine).inner.lock().unwrap();
+    let (ud, cfg, udb, cw) = {
+        let mut guard = unsafe { lock_guard(&*engine) };
         guard.sync_snapshot()
     };
     let res = ime_core::gdrive::sync_snapshot_io(ud.as_deref(), &cfg, &udb, &cw);
     let summary = match res {
         Ok(outcome) => {
-            if let Ok(mut guard) = unsafe { (*engine).inner.lock() } {
-                guard.apply_sync_outcome(&outcome);
-            }
+            let mut guard = unsafe { lock_guard(&*engine) };
+            guard.apply_sync_outcome(&outcome);
             outcome.summary
         }
         Err(msg) => ime_core::SyncSummary {
@@ -254,8 +265,8 @@ pub extern "C" fn jyutime_userdb_stats(engine: *mut JyutEngine) -> *mut c_char {
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let (phrases, bigrams, custom_words) = unsafe {
-        let guard = (*engine).inner.lock().unwrap();
+    let (phrases, bigrams, custom_words) = {
+        let guard = unsafe { lock_guard(&*engine) };
         guard.userdb_stats()
     };
     json_to_cstr(&serde_json::json!({
@@ -271,8 +282,8 @@ pub extern "C" fn jyutime_clear_userdb(engine: *mut JyutEngine) -> *mut c_char {
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    unsafe {
-        let mut guard = (*engine).inner.lock().unwrap();
+    {
+        let mut guard = unsafe { lock_guard(&*engine) };
         guard.clear_userdb();
     }
     json_to_cstr(&serde_json::json!({
@@ -286,8 +297,8 @@ pub extern "C" fn jyutime_gdrive_status(engine: *mut JyutEngine) -> *mut c_char 
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let st = unsafe {
-        let guard = (*engine).inner.lock().unwrap();
+    let st = {
+        let guard = unsafe { lock_guard(&*engine) };
         guard.gdrive_status()
     };
     json_to_cstr(&st)
@@ -303,24 +314,23 @@ pub extern "C" fn jyutime_gdrive_login(
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let raw_cid = cstr_to_string(client_id);
-    let raw_csec = cstr_to_string(client_secret);
-    let cid = ime_core::gdrive::effective_client_id(raw_cid.as_deref()).unwrap_or_default();
-    let csec = ime_core::gdrive::effective_client_secret(raw_csec.as_deref());
+    let raw_cid = cstr_as_str(client_id);
+    let raw_csec = cstr_as_str(client_secret);
+    let cid = ime_core::gdrive::effective_client_id(raw_cid).unwrap_or_default();
+    let csec = ime_core::gdrive::effective_client_secret(raw_csec);
     let dir = std::env::var_os("HOME")
         .map(|h| PathBuf::from(h).join("Library/Application Support/JyutIME"))
         .unwrap_or_else(|| PathBuf::from("."));
     let out = match ime_core::gdrive::login_with_loopback(&dir, &cid, csec.as_deref()) {
         Ok(tok) => {
-            if let Ok(mut guard) = unsafe { (*engine).inner.lock() } {
-                if let Some(manual_id) = raw_cid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                    guard.config.gdrive_client_id = Some(manual_id);
-                }
-                if let Some(manual_sec) = raw_csec.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-                    guard.config.gdrive_client_secret = Some(manual_sec);
-                }
-                let _ = guard.config.save_to(&dir.join("config.json"));
+            let mut guard = unsafe { lock_guard(&*engine) };
+            if let Some(manual_id) = raw_cid.map(str::trim).filter(|s| !s.is_empty()) {
+                guard.config.gdrive_client_id = Some(manual_id.to_string());
             }
+            if let Some(manual_sec) = raw_csec.map(str::trim).filter(|s| !s.is_empty()) {
+                guard.config.gdrive_client_secret = Some(manual_sec.to_string());
+            }
+            let _ = guard.config.save_to(&dir.join("config.json"));
             serde_json::json!({
                 "ok": true,
                 "email": tok.email,
@@ -342,8 +352,8 @@ pub extern "C" fn jyutime_gdrive_logout(engine: *mut JyutEngine) -> *mut c_char 
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    unsafe {
-        let mut guard = (*engine).inner.lock().unwrap();
+    {
+        let mut guard = unsafe { lock_guard(&*engine) };
         guard.gdrive_logout();
     }
     json_to_cstr(&serde_json::json!({
@@ -357,8 +367,8 @@ pub extern "C" fn jyutime_shift_tap(engine: *mut JyutEngine) -> *mut c_char {
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let resp = unsafe {
-        let mut guard = (*engine).inner.lock().unwrap();
+    let resp = {
+        let mut guard = unsafe { lock_guard(&*engine) };
         guard.handle_shift_tap()
     };
     response_to_cstr(&resp)
@@ -369,8 +379,8 @@ pub extern "C" fn jyutime_reset(engine: *mut JyutEngine) -> *mut c_char {
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let resp = unsafe {
-        let mut guard = (*engine).inner.lock().unwrap();
+    let resp = {
+        let mut guard = unsafe { lock_guard(&*engine) };
         guard.reset()
     };
     response_to_cstr(&resp)
@@ -384,10 +394,10 @@ pub extern "C" fn jyutime_toggle_option(
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let name = cstr_to_string(opt_name).unwrap_or_default();
-    let resp = unsafe {
-        let mut guard = (*engine).inner.lock().unwrap();
-        guard.toggle_option(&name)
+    let name = cstr_as_str(opt_name).unwrap_or("");
+    let resp = {
+        let mut guard = unsafe { lock_guard(&*engine) };
+        guard.toggle_option(name)
     };
     response_to_cstr(&resp)
 }
@@ -398,8 +408,8 @@ pub extern "C" fn jyutime_sync_userdb(engine: *mut JyutEngine) -> c_int {
     if engine.is_null() {
         return -1;
     }
-    let res = unsafe {
-        let mut guard = (*engine).inner.lock().unwrap();
+    let res = {
+        let mut guard = unsafe { lock_guard(&*engine) };
         guard.sync_userdb()
     };
     match res {

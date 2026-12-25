@@ -28,6 +28,8 @@ pub struct CustomWords {
     #[serde(skip)]
     index: HashMap<String, Vec<(String, u32)>>,
     #[serde(skip)]
+    active_count_cache: usize,
+    #[serde(skip)]
     path: Option<PathBuf>,
 }
 
@@ -52,8 +54,13 @@ impl CustomWords {
 
     pub fn rebuild_index(&mut self) {
         self.index.clear();
+        let mut active = 0usize;
         for e in &self.entries {
-            if e.deleted || e.code.is_empty() || e.text.is_empty() {
+            if e.deleted {
+                continue;
+            }
+            active += 1;
+            if e.code.is_empty() || e.text.is_empty() {
                 continue;
             }
             let key = e.code.to_lowercase();
@@ -63,8 +70,9 @@ impl CustomWords {
                 .push((e.text.clone(), e.weight));
         }
         for bucket in self.index.values_mut() {
-            bucket.sort_by(|a, b| b.1.cmp(&a.1));
+            bucket.sort_by_key(|a| std::cmp::Reverse(a.1));
         }
+        self.active_count_cache = active;
     }
 
     #[inline]
@@ -75,8 +83,9 @@ impl CustomWords {
             .unwrap_or(&[])
     }
 
+    #[inline]
     pub fn active_count(&self) -> usize {
-        self.entries.iter().filter(|e| !e.deleted).count()
+        self.active_count_cache
     }
 
     pub fn upsert(&mut self, code: &str, text: &str, weight: u32, now_epoch: i64) {
@@ -161,9 +170,6 @@ impl CustomWords {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("建立自訂詞庫目錄失敗：{e}"))?;
-        }
         let data = serde_json::to_string_pretty(self).map_err(|e| format!("序列化自訂詞庫失敗：{e}"))?;
         crate::fs_util::atomic_write(path, data.as_bytes(), false)
     }
@@ -189,5 +195,6 @@ mod tests {
         assert_eq!(a.lookup("tst")[0].1, 600_000);
         assert!(a.lookup("abc").is_empty());
         assert_eq!(a.lookup("xyz")[0].0, "新詞彙");
+        assert_eq!(a.active_count(), 2);
     }
 }
