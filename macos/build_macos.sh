@@ -9,7 +9,7 @@ MACOS="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
 
 echo "[1/4] Building Rust static library (ime-ffi)..."
-(cd "$ROOT" && cargo build --release -p ime-ffi)
+(cd "$ROOT" && MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --release -p ime-ffi)
 
 if [ ! -f "$ROOT/data/jyutime.dat" ]; then
     echo "ERROR: $ROOT/data/jyutime.dat not found. Run ime-compiler first."
@@ -209,6 +209,7 @@ swiftc \
     -framework SwiftUI \
     -framework InputMethodKit \
     -framework Carbon \
+    -framework IOKit \
     -o "$MACOS/JyutIME"
 
 echo "[4/4] Ad-hoc code signing JyutIME.app..."

@@ -1,6 +1,7 @@
 #ifndef JYUTIME_H
 #define JYUTIME_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -29,6 +30,12 @@ char *jyutime_reload_config(JyutEngine *engine);
 char *jyutime_reload_custom_words(JyutEngine *engine);
 char *jyutime_sync_all(JyutEngine *engine);
 char *jyutime_userdb_stats(JyutEngine *engine);
+char *jyutime_userdb_list(JyutEngine *engine, const char *query, int filter_bigram);
+char *jyutime_userdb_remove(JyutEngine *engine, const char *raw_key);
+char *jyutime_check_updates(void);
+char *jyutime_select_candidate(JyutEngine *engine, size_t index);
+char *jyutime_page_candidates(JyutEngine *engine, int next);
+char *jyutime_caps_tap(JyutEngine *engine);
 char *jyutime_clear_userdb(JyutEngine *engine);
 char *jyutime_gdrive_status(JyutEngine *engine);
 char *jyutime_gdrive_login(JyutEngine *engine, const char *client_id, const char *client_secret);

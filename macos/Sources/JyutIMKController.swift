@@ -1,5 +1,32 @@
 import AppKit
 import InputMethodKit
+import IOKit
+import IOKit.hidsystem
+
+private enum CapsLockHelper {
+    /// Clears the hardware CapsLock modifier lock state via documented public IOKit API.
+    /// Returns true if the state was cleared successfully.
+    static func clearCapsLockState() -> Bool {
+        let service = IOServiceGetMatchingService(
+            kIOMainPortDefault,
+            IOServiceMatching(kIOHIDSystemClass)
+        )
+        guard service != 0 else { return false }
+        defer { IOObjectRelease(service) }
+
+        var conn: io_connect_t = 0
+        let openResult = IOServiceOpen(
+            service,
+            mach_task_self_,
+            UInt32(kIOHIDParamConnectType),
+            &conn
+        )
+        guard openResult == KERN_SUCCESS else { return false }
+        defer { IOServiceClose(conn) }
+
+        return IOHIDSetModifierLockState(conn, Int32(kIOHIDCapsLockState), false) == KERN_SUCCESS
+    }
+}
 
 @objc(JyutIMKController)
 final class JyutIMKController: IMKInputController {
@@ -132,13 +159,23 @@ final class JyutIMKController: IMKInputController {
                 }
             } else if event.keyCode == 57 {
                 shiftDownOnly = false
-                if mods.isEmpty, let resp = RustEngine.shared.capsTap(), resp.handled {
-                    applyResponse(resp, client: client)
-                    ModeToastController.shared.applyTheme(resp.state.candidate_theme)
-                    ModeToastController.shared.showModeToast(
-                        ascii: resp.state.ascii_mode,
-                        at: caretRect(for: client)
-                    )
+                // Only toggle on CapsLock OFF -> ON transitions so turning an existing
+                // CapsLock off never triggers a spurious mode switch.
+                if mods.isEmpty,
+                   event.modifierFlags.contains(.capsLock),
+                   let resp = RustEngine.shared.capsTap(),
+                   resp.handled {
+                    if CapsLockHelper.clearCapsLockState() {
+                        applyResponse(resp, client: client)
+                        ModeToastController.shared.applyTheme(resp.state.candidate_theme)
+                        ModeToastController.shared.showModeToast(
+                            ascii: resp.state.ascii_mode,
+                            at: caretRect(for: client)
+                        )
+                    } else {
+                        // Avoid leaving ascii_mode flipped while hardware CapsLock remains ON.
+                        _ = RustEngine.shared.capsTap()
+                    }
                 }
             } else {
                 shiftDownOnly = false

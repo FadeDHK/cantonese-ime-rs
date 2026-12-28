@@ -877,7 +877,7 @@ final class CandidateWindowController {
             candidatesStack.alignment = .leading
             candidatesStack.spacing = m.rowGapV
             contentStack.orientation = .vertical
-            contentStack.alignment = .leading
+            contentStack.alignment = .trailing
             contentStack.spacing = 4
             contentStack.edgeInsets = NSEdgeInsets(
                 top: showHeader ? 4 : m.padY,

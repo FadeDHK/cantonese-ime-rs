@@ -64,7 +64,7 @@ struct JyutConfig: Codable, Equatable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        page_size = max(5, min(9, try c.decodeIfPresent(Int.self, forKey: .page_size) ?? 8))
+        page_size = max(5, min(8, try c.decodeIfPresent(Int.self, forKey: .page_size) ?? 8))
         emoji_enabled = try c.decodeIfPresent(Bool.self, forKey: .emoji_enabled) ?? true
         prediction_enabled = try c.decodeIfPresent(Bool.self, forKey: .prediction_enabled) ?? true
         hk_variants_enabled = try c.decodeIfPresent(Bool.self, forKey: .hk_variants_enabled) ?? true
@@ -150,7 +150,7 @@ struct JyutConfig: Codable, Equatable {
     mutating func save() {
         updated_at = Int64(Date().timeIntervalSince1970)
         font_size = max(13, min(24, font_size))
-        page_size = max(5, min(9, page_size))
+        page_size = max(5, min(8, page_size))
         auto_space_ttl_secs = max(3, min(30, auto_space_ttl_secs))
         candidate_layout = JyutConfigNormalization.layout(candidate_layout)
         candidate_theme = JyutConfigNormalization.theme(candidate_theme)
@@ -660,6 +660,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var selectedSection: SettingsSection = .appearance
     @Published var previewBackdrop: PreviewBackdrop = .wallpaper
     @Published var previewSelectedIndex: Int = 0
+    @Published var hoveredThemeId: String? = nil
     @Published var config: JyutConfig
     @Published var customWords: CustomWordsFile
     @Published var statusMessage: String = ""
@@ -1500,9 +1501,9 @@ private struct ThemeSwatchCard: View {
     let label: String
     let isSelected: Bool
     let isDark: Bool
+    let isHovered: Bool
+    let onHoverChange: (Bool) -> Void
     let action: () -> Void
-
-    @State private var isHovered = false
 
     var body: some View {
         let tok = PreviewThemeTokens.resolve(themeId: themeId, isDark: isDark)
@@ -1523,7 +1524,7 @@ private struct ThemeSwatchCard: View {
                         )
                         .overlay(
                             HStack(spacing: 5) {
-                                Text("粵")
+                                Text("JY")
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundColor(tok.hselFg)
                                     .frame(width: 32, height: 15)
@@ -1575,7 +1576,7 @@ private struct ThemeSwatchCard: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering in
-            isHovered = hovering
+            onHoverChange(hovering)
         }
     }
 }
@@ -1864,7 +1865,15 @@ struct SettingsView: View {
                             themeId: item.id,
                             label: item.label,
                             isSelected: vm.config.candidate_theme == item.id,
-                            isDark: isDark
+                            isDark: isDark,
+                            isHovered: vm.hoveredThemeId == item.id,
+                            onHoverChange: { hovering in
+                                if hovering {
+                                    vm.hoveredThemeId = item.id
+                                } else if vm.hoveredThemeId == item.id {
+                                    vm.hoveredThemeId = nil
+                                }
+                            }
                         ) {
                             if vm.config.candidate_theme != item.id {
                                 vm.config.candidate_theme = item.id
@@ -1945,13 +1954,13 @@ struct SettingsView: View {
                     SettingRow(
                         symbol: "square.grid.3x3",
                         title: "每頁候選詞數量",
-                        description: "控制單頁顯示的候選詞上限（5–9 個）"
+                        description: "控制單頁顯示的候選詞上限（5–8 個）"
                     ) {
                         Picker("", selection: Binding(
                             get: { vm.config.page_size },
                             set: { vm.config.page_size = $0; vm.save() }
                         )) {
-                            ForEach(5...9, id: \.self) { n in
+                            ForEach(5...8, id: \.self) { n in
                                 Text("\(n)").tag(n)
                             }
                         }
@@ -2592,10 +2601,11 @@ struct SettingsView: View {
                     ) {
                         TextField("mac-main", text: Binding(
                             get: { vm.config.device_id },
-                            set: { vm.config.device_id = $0; vm.save() }
+                            set: { vm.config.device_id = $0 }
                         ))
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 170)
+                        .onSubmit { vm.save() }
                     }
                 }
                 .padding(14)

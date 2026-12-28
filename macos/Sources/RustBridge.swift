@@ -1,40 +1,5 @@
 import Foundation
 
-// MARK: - New v0.5.0 C-ABI exports (linked directly against libjyutime_ffi.a)
-
-@_silgen_name("jyutime_userdb_list")
-private func _jyutime_userdb_list(
-    _ engine: OpaquePointer,
-    _ query: UnsafePointer<CChar>?,
-    _ filterBigram: Int32
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("jyutime_userdb_remove")
-private func _jyutime_userdb_remove(
-    _ engine: OpaquePointer,
-    _ rawKey: UnsafePointer<CChar>?
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("jyutime_check_updates")
-private func _jyutime_check_updates() -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("jyutime_select_candidate")
-private func _jyutime_select_candidate(
-    _ engine: OpaquePointer,
-    _ index: UInt
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("jyutime_page_candidates")
-private func _jyutime_page_candidates(
-    _ engine: OpaquePointer,
-    _ next: Int32
-) -> UnsafeMutablePointer<CChar>?
-
-@_silgen_name("jyutime_caps_tap")
-private func _jyutime_caps_tap(
-    _ engine: OpaquePointer
-) -> UnsafeMutablePointer<CChar>?
-
 struct CandidateItem: Codable {
     let label: String
     let text: String
@@ -186,7 +151,6 @@ struct GDriveLoginResult: Codable {
 final class RustEngine {
     static let shared = RustEngine()
     private var ptr: OpaquePointer?
-    private let decoder = JSONDecoder()
 
     private init() {
         guard let resPath = Bundle.main.resourcePath else { return }
@@ -300,17 +264,17 @@ final class RustEngine {
 
     func capsTap() -> ActionResponse? {
         guard let p = ptr else { return nil }
-        return consume(_jyutime_caps_tap(p))
+        return consume(jyutime_caps_tap(p))
     }
 
     func selectCandidate(index: Int) -> ActionResponse? {
         guard let p = ptr, index >= 0 else { return nil }
-        return consume(_jyutime_select_candidate(p, UInt(index)))
+        return consume(jyutime_select_candidate(p, index))
     }
 
     func pageCandidates(next: Bool) -> ActionResponse? {
         guard let p = ptr else { return nil }
-        return consume(_jyutime_page_candidates(p, next ? 1 : 0))
+        return consume(jyutime_page_candidates(p, next ? 1 : 0))
     }
 
     /// List learned UserDB rows (capped at 500).
@@ -324,7 +288,7 @@ final class RustEngine {
         case .none: flag = -1
         }
         let raw: UnsafeMutablePointer<CChar>? = query.withCString {
-            _jyutime_userdb_list(p, $0, flag)
+            jyutime_userdb_list(p, $0, flag)
         }
         return consumeJSON(raw, as: [UserDbRow].self) ?? []
     }
@@ -332,14 +296,14 @@ final class RustEngine {
     func removeUserDbEntry(rawKey: String) -> Bool {
         guard let p = ptr, !rawKey.isEmpty else { return false }
         let raw: UnsafeMutablePointer<CChar>? = rawKey.withCString {
-            _jyutime_userdb_remove(p, $0)
+            jyutime_userdb_remove(p, $0)
         }
         return consumeJSON(raw, as: UserDbRemoveResult.self)?.removed ?? false
     }
 
     /// Check GitHub Releases for a newer version (blocking HTTP — call on a background queue).
     func checkUpdates() -> UpdateCheckResult {
-        return consumeJSON(_jyutime_check_updates(), as: UpdateCheckResult.self)
+        return consumeJSON(jyutime_check_updates(), as: UpdateCheckResult.self)
             ?? UpdateCheckResult(error: "檢查更新回應解析失敗。")
     }
 
@@ -382,6 +346,6 @@ final class RustEngine {
         defer { jyutime_free_string(raw) }
         let len = strlen(raw)
         let data = Data(bytesNoCopy: raw, count: len, deallocator: .none)
-        return try? decoder.decode(T.self, from: data)
+        return try? JSONDecoder().decode(T.self, from: data)
     }
 }
