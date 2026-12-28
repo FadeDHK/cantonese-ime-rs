@@ -2,6 +2,75 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+// MARK: - Atomic Private File I/O & Corruption Backup
+
+private enum JyutAtomicFile {
+    static let privateMode = NSNumber(value: Int16(0o600))
+
+    static func writePrivate(_ data: Data, to url: URL) throws {
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let tmp = dir.appendingPathComponent(
+            ".\(url.lastPathComponent).tmp-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)"
+        )
+        var shouldCleanupTmp = true
+        defer {
+            if shouldCleanupTmp && fm.fileExists(atPath: tmp.path) {
+                try? fm.removeItem(at: tmp)
+            }
+        }
+
+        let created = fm.createFile(
+            atPath: tmp.path,
+            contents: data,
+            attributes: [.posixPermissions: privateMode]
+        )
+        if !created {
+            throw NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileWriteUnknownError,
+                userInfo: [NSLocalizedDescriptionKey: "無法建立暫存檔案：\(tmp.lastPathComponent)"]
+            )
+        }
+        try? fm.setAttributes([.posixPermissions: privateMode], ofItemAtPath: tmp.path)
+
+        if fm.fileExists(atPath: url.path) {
+            _ = try fm.replaceItemAt(url, withItemAt: tmp)
+        } else {
+            try fm.moveItem(at: tmp, to: url)
+        }
+        shouldCleanupTmp = false
+        try? fm.setAttributes([.posixPermissions: privateMode], ofItemAtPath: url.path)
+    }
+
+    static func backupCorruptFile(at url: URL) -> String? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return nil }
+        let ts = Int64(Date().timeIntervalSince1970)
+        var backupName = "\(url.lastPathComponent).corrupt-\(ts)"
+        var backupURL = url.deletingLastPathComponent().appendingPathComponent(backupName)
+        if fm.fileExists(atPath: backupURL.path) {
+            let suffix = String(UUID().uuidString.prefix(6)).lowercased()
+            backupName = "\(url.lastPathComponent).corrupt-\(ts)-\(suffix)"
+            backupURL = url.deletingLastPathComponent().appendingPathComponent(backupName)
+        }
+        do {
+            try fm.moveItem(at: url, to: backupURL)
+            try? fm.setAttributes([.posixPermissions: privateMode], ofItemAtPath: backupURL.path)
+            return backupName
+        } catch {
+            return nil
+        }
+    }
+}
+
+struct FileLoadOutcome<T> {
+    let value: T
+    let errorMessage: String?
+}
+
 // MARK: - Config & Normalization
 
 struct AppOptionConfig: Codable, Equatable {
@@ -9,29 +78,37 @@ struct AppOptionConfig: Codable, Equatable {
 }
 
 enum JyutConfigNormalization {
-    static let validThemes: [(id: String, label: String)] = [
-        ("system", "跟隨系統"),
-        ("slate", "石板深藍"),
-        ("nord", "北歐極光"),
-        ("paper", "紙墨清雅"),
-        ("ink", "純黑高對比"),
-    ]
+    static let validSyncIntervals: [Int] = [60, 300, 900, 1800]
 
     static func theme(_ raw: String) -> String {
-        switch raw {
-        case "slate", "nord", "paper", "ink":
-            return raw
-        default:
-            return "system"
-        }
+        JyutThemePreset.from(name: raw).rawValue
     }
 
     static func density(_ raw: String) -> String {
-        raw == "compact" ? "compact" : "comfortable"
+        JyutDensityPreset.from(name: raw).rawValue
     }
 
     static func layout(_ raw: String) -> String {
         raw == "vertical" ? "vertical" : "horizontal"
+    }
+
+    static func syncInterval(_ raw: Int) -> Int {
+        if validSyncIntervals.contains(raw) {
+            return raw
+        }
+        if raw <= 0 {
+            return 300
+        }
+        if raw <= 60 {
+            return 60
+        }
+        if raw <= 300 {
+            return 300
+        }
+        if raw <= 900 {
+            return 900
+        }
+        return 1800
     }
 }
 
@@ -83,9 +160,12 @@ struct JyutConfig: Codable, Equatable {
         caps_lock_switch = try c.decodeIfPresent(Bool.self, forKey: .caps_lock_switch) ?? false
         win_backdrop_acrylic = try c.decodeIfPresent(Bool.self, forKey: .win_backdrop_acrylic) ?? false
         sync_dir = try c.decodeIfPresent(String.self, forKey: .sync_dir)
-        device_id = try c.decodeIfPresent(String.self, forKey: .device_id) ?? "mac-main"
+        let rawDeviceId = try c.decodeIfPresent(String.self, forKey: .device_id) ?? "mac-main"
+        let trimmedDeviceId = rawDeviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        device_id = trimmedDeviceId.isEmpty ? "mac-main" : trimmedDeviceId
         auto_sync_enabled = try c.decodeIfPresent(Bool.self, forKey: .auto_sync_enabled) ?? true
-        auto_sync_interval_secs = try c.decodeIfPresent(Int.self, forKey: .auto_sync_interval_secs) ?? 300
+        let rawInterval = try c.decodeIfPresent(Int.self, forKey: .auto_sync_interval_secs) ?? 300
+        auto_sync_interval_secs = JyutConfigNormalization.syncInterval(rawInterval)
         gdrive_client_id = try c.decodeIfPresent(String.self, forKey: .gdrive_client_id)
         gdrive_client_secret = try c.decodeIfPresent(String.self, forKey: .gdrive_client_secret)
         updated_at = try c.decodeIfPresent(Int64.self, forKey: .updated_at) ?? 0
@@ -138,40 +218,61 @@ struct JyutConfig: Codable, Equatable {
         userDir.appendingPathComponent("custom_words.json")
     }
 
-    static func load() -> JyutConfig {
+    static func loadWithStatus() -> FileLoadOutcome<JyutConfig> {
         let url = configURL
-        guard let data = try? Data(contentsOf: url),
-              let cfg = try? JSONDecoder().decode(JyutConfig.self, from: data) else {
-            return JyutConfig()
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return FileLoadOutcome(value: JyutConfig(), errorMessage: nil)
         }
-        return cfg
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            return FileLoadOutcome(
+                value: JyutConfig(),
+                errorMessage: "無法讀取設定檔 config.json：\(error.localizedDescription)"
+            )
+        }
+        do {
+            let cfg = try JSONDecoder().decode(JyutConfig.self, from: data)
+            return FileLoadOutcome(value: cfg, errorMessage: nil)
+        } catch {
+            let backup = JyutAtomicFile.backupCorruptFile(at: url)
+            let msg: String
+            if let backup = backup {
+                msg = "設定檔 config.json 格式損毀，已備份為 \(backup) 並暫以預設值載入。"
+            } else {
+                msg = "設定檔 config.json 格式損毀，暫以預設值載入（自動備份失敗）。"
+            }
+            return FileLoadOutcome(value: JyutConfig(), errorMessage: msg)
+        }
     }
 
-    mutating func save() {
+    static func load() -> JyutConfig {
+        loadWithStatus().value
+    }
+
+    @discardableResult
+    mutating func save() -> Bool {
         updated_at = Int64(Date().timeIntervalSince1970)
         font_size = max(13, min(24, font_size))
         page_size = max(5, min(8, page_size))
         auto_space_ttl_secs = max(3, min(30, auto_space_ttl_secs))
+        auto_sync_interval_secs = JyutConfigNormalization.syncInterval(auto_sync_interval_secs)
         candidate_layout = JyutConfigNormalization.layout(candidate_layout)
         candidate_theme = JyutConfigNormalization.theme(candidate_theme)
         candidate_density = JyutConfigNormalization.density(candidate_density)
+        let trimmedDevice = device_id.trimmingCharacters(in: .whitespacesAndNewlines)
+        device_id = trimmedDevice.isEmpty ? "mac-main" : trimmedDevice
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(self) else { return }
-        let url = Self.configURL
-        let tmp = url.appendingPathExtension("tmp")
         do {
-            try data.write(to: tmp, options: .atomic)
-            if FileManager.default.fileExists(atPath: url.path) {
-                _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
-            } else {
-                try FileManager.default.moveItem(at: tmp, to: url)
-            }
+            let data = try encoder.encode(self)
+            try JyutAtomicFile.writePrivate(data, to: Self.configURL)
             _ = RustEngine.shared.reloadConfig()
+            return true
         } catch {
-            try? data.write(to: url, options: .atomic)
-            _ = RustEngine.shared.reloadConfig()
+            return false
         }
     }
 }
@@ -189,37 +290,55 @@ struct CustomWordItem: Codable, Equatable, Identifiable {
 struct CustomWordsFile: Codable {
     var entries: [CustomWordItem] = []
 
-    static func load() -> CustomWordsFile {
+    static func loadWithStatus() -> FileLoadOutcome<CustomWordsFile> {
         let url = JyutConfig.customWordsURL
-        guard let data = try? Data(contentsOf: url),
-              let cw = try? JSONDecoder().decode(CustomWordsFile.self, from: data) else {
-            return CustomWordsFile()
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return FileLoadOutcome(value: CustomWordsFile(), errorMessage: nil)
         }
-        return cw
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            return FileLoadOutcome(
+                value: CustomWordsFile(),
+                errorMessage: "無法讀取自訂詞庫 custom_words.json：\(error.localizedDescription)"
+            )
+        }
+        do {
+            let cw = try JSONDecoder().decode(CustomWordsFile.self, from: data)
+            return FileLoadOutcome(value: cw, errorMessage: nil)
+        } catch {
+            let backup = JyutAtomicFile.backupCorruptFile(at: url)
+            let msg: String
+            if let backup = backup {
+                msg = "自訂詞庫 custom_words.json 格式損毀，已備份為 \(backup) 並暫以空白清單載入。"
+            } else {
+                msg = "自訂詞庫 custom_words.json 格式損毀，暫以空白清單載入（自動備份失敗）。"
+            }
+            return FileLoadOutcome(value: CustomWordsFile(), errorMessage: msg)
+        }
     }
 
-    func save() {
+    static func load() -> CustomWordsFile {
+        loadWithStatus().value
+    }
+
+    @discardableResult
+    func save() -> Bool {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(self) else { return }
-        let url = JyutConfig.customWordsURL
-        let tmp = url.appendingPathExtension("tmp")
         do {
-            try data.write(to: tmp, options: .atomic)
-            if FileManager.default.fileExists(atPath: url.path) {
-                _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
-            } else {
-                try FileManager.default.moveItem(at: tmp, to: url)
-            }
+            let data = try encoder.encode(self)
+            try JyutAtomicFile.writePrivate(data, to: JyutConfig.customWordsURL)
             _ = RustEngine.shared.reloadCustomWords()
+            return true
         } catch {
-            try? data.write(to: url, options: .atomic)
-            _ = RustEngine.shared.reloadCustomWords()
+            return false
         }
     }
 }
 
-// MARK: - Navigation, Backdrop, Toast & Theme Tokens
+// MARK: - Navigation, Backdrop, Toast & Lightweight State
 
 enum SettingsSection: String, CaseIterable, Identifiable {
     case appearance = "外觀與主題"
@@ -251,6 +370,14 @@ enum PreviewBackdrop: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum PreviewAppearance: String, CaseIterable, Identifiable {
+    case system = "跟隨系統"
+    case light = "淺色"
+    case dark = "深色"
+
+    var id: String { rawValue }
+}
+
 enum UserDbFilter: Int, CaseIterable, Identifiable {
     case all = 0
     case phrases = 1
@@ -278,12 +405,14 @@ enum UserDbFilter: Int, CaseIterable, Identifiable {
 enum SettingsToastKind {
     case info
     case success
+    case warning
     case error
 
     var symbol: String {
         switch self {
         case .info: return "info.circle.fill"
         case .success: return "checkmark.circle.fill"
+        case .warning: return "exclamationmark.circle.fill"
         case .error: return "exclamationmark.triangle.fill"
         }
     }
@@ -292,6 +421,7 @@ enum SettingsToastKind {
         switch self {
         case .info: return .accentColor
         case .success: return Color(red: 0.20, green: 0.72, blue: 0.34)
+        case .warning: return Color(red: 0.90, green: 0.58, blue: 0.12)
         case .error: return Color(red: 0.90, green: 0.28, blue: 0.26)
         }
     }
@@ -303,355 +433,15 @@ struct SettingsToast: Equatable {
     let kind: SettingsToastKind
 }
 
-struct PreviewThemeTokens {
-    let bgTop: Color
-    let bgBot: Color
-    let borderSolid: Color
-    let rim: Color
-    let divider: Color
-    let hoverFill: Color
-    let hoverBorder: Color
-    let vsel: Color
-    let accent: Color
-    let hselFg: Color
-    let hselMuted: Color
-    let text: Color
-    let muted: Color
-    let comment: Color
-    let chipBg: Color
-    let chipBorder: Color
-    let chipText: Color
-    let sheenAlpha: Double
-
-    static func rgb(_ r: Int, _ g: Int, _ b: Int, _ a: Double = 1.0) -> Color {
-        Color(.sRGB, red: Double(r) / 255.0, green: Double(g) / 255.0, blue: Double(b) / 255.0, opacity: a)
-    }
-
-    static func systemAccentColor() -> (color: Color, isLight: Bool) {
-        let ns = NSColor.controlAccentColor.usingColorSpace(.sRGB)
-            ?? NSColor(srgbRed: 0.0, green: 0.48, blue: 1.0, alpha: 1.0)
-        let r = Double(ns.redComponent)
-        let g = Double(ns.greenComponent)
-        let b = Double(ns.blueComponent)
-        let lum = 0.299 * r + 0.587 * g + 0.114 * b
-        return (Color(.sRGB, red: r, green: g, blue: b, opacity: 1.0), lum > 0.62)
-    }
-
-    static func resolve(themeId: String, isDark: Bool) -> PreviewThemeTokens {
-        func makeChip(_ accent: Color, dark: Bool) -> (Color, Color, Color) {
-            (accent.opacity(dark ? 0.16 : 0.12), accent.opacity(0.30), accent)
-        }
-
-        if isDark {
-            switch themeId {
-            case "slate":
-                let accent = rgb(0x7C, 0xC4, 0xFA)
-                let (cBg, cBd, cFg) = makeChip(accent, dark: true)
-                return PreviewThemeTokens(
-                    bgTop: rgb(0x24, 0x30, 0x40),
-                    bgBot: rgb(0x1C, 0x26, 0x34),
-                    borderSolid: rgb(0x3B, 0x4E, 0x66),
-                    rim: rgb(0xDC, 0xEA, 0xFF, 0.12),
-                    divider: rgb(0x9D, 0xB7, 0xD8, 0.14),
-                    hoverFill: rgb(0xDC, 0xEA, 0xFF, 0.09),
-                    hoverBorder: rgb(0x9D, 0xB7, 0xD8, 0.16),
-                    vsel: rgb(0x7C, 0xC4, 0xFA, 0.16),
-                    accent: accent,
-                    hselFg: rgb(0x0D, 0x11, 0x17),
-                    hselMuted: rgb(0x1E, 0x26, 0x30, 0.88),
-                    text: rgb(0xEF, 0xF4, 0xFA),
-                    muted: rgb(0xA9, 0xBA, 0xCF),
-                    comment: rgb(0x84, 0x99, 0xB3),
-                    chipBg: cBg,
-                    chipBorder: cBd,
-                    chipText: cFg,
-                    sheenAlpha: 0.20
-                )
-            case "nord":
-                let accent = rgb(0x88, 0xC0, 0xD0)
-                let (cBg, cBd, cFg) = makeChip(accent, dark: true)
-                return PreviewThemeTokens(
-                    bgTop: rgb(0x3B, 0x42, 0x52),
-                    bgBot: rgb(0x2E, 0x34, 0x40),
-                    borderSolid: rgb(0x4C, 0x56, 0x6A),
-                    rim: rgb(0xEC, 0xEF, 0xF4, 0.11),
-                    divider: rgb(0xD8, 0xDE, 0xE9, 0.13),
-                    hoverFill: rgb(0x43, 0x4C, 0x5E, 0.85),
-                    hoverBorder: rgb(0x61, 0x6E, 0x88, 0.45),
-                    vsel: rgb(0x88, 0xC0, 0xD0, 0.18),
-                    accent: accent,
-                    hselFg: rgb(0x0D, 0x11, 0x17),
-                    hselMuted: rgb(0x1E, 0x26, 0x30, 0.88),
-                    text: rgb(0xEC, 0xEF, 0xF4),
-                    muted: rgb(0xB8, 0xC1, 0xD1),
-                    comment: rgb(0x93, 0xA1, 0xB8),
-                    chipBg: cBg,
-                    chipBorder: cBd,
-                    chipText: cFg,
-                    sheenAlpha: 0.20
-                )
-            case "paper":
-                let accent = rgb(0xE0, 0xA4, 0x7A)
-                let (cBg, cBd, cFg) = makeChip(accent, dark: true)
-                return PreviewThemeTokens(
-                    bgTop: rgb(0x30, 0x2B, 0x26),
-                    bgBot: rgb(0x26, 0x21, 0x1D),
-                    borderSolid: rgb(0x4A, 0x42, 0x3A),
-                    rim: rgb(0xF5, 0xE9, 0xDA, 0.10),
-                    divider: rgb(0xE8, 0xDC, 0xCD, 0.12),
-                    hoverFill: rgb(0xF5, 0xE9, 0xDA, 0.08),
-                    hoverBorder: rgb(0xE8, 0xDC, 0xCD, 0.14),
-                    vsel: rgb(0xE0, 0xA4, 0x7A, 0.18),
-                    accent: accent,
-                    hselFg: rgb(0x1C, 0x19, 0x17),
-                    hselMuted: rgb(0x2E, 0x28, 0x24, 0.88),
-                    text: rgb(0xF5, 0xEF, 0xE6),
-                    muted: rgb(0xBD, 0xB1, 0xA3),
-                    comment: rgb(0x9C, 0x8E, 0x7F),
-                    chipBg: cBg,
-                    chipBorder: cBd,
-                    chipText: cFg,
-                    sheenAlpha: 0.20
-                )
-            case "ink":
-                let accent = rgb(0x4C, 0xC2, 0xFF)
-                let (cBg, cBd, cFg) = makeChip(accent, dark: true)
-                return PreviewThemeTokens(
-                    bgTop: rgb(0x14, 0x14, 0x14),
-                    bgBot: rgb(0x0B, 0x0B, 0x0B),
-                    borderSolid: rgb(0x38, 0x38, 0x38),
-                    rim: Color.white.opacity(0.18),
-                    divider: Color.white.opacity(0.18),
-                    hoverFill: Color.white.opacity(0.12),
-                    hoverBorder: Color.white.opacity(0.24),
-                    vsel: rgb(0x4C, 0xC2, 0xFF, 0.22),
-                    accent: accent,
-                    hselFg: .black,
-                    hselMuted: rgb(0x14, 0x14, 0x14, 0.90),
-                    text: .white,
-                    muted: rgb(0xC8, 0xC8, 0xC8),
-                    comment: rgb(0xA6, 0xA6, 0xA6),
-                    chipBg: cBg,
-                    chipBorder: cBd,
-                    chipText: cFg,
-                    sheenAlpha: 0.20
-                )
-            default:
-                let sys = systemAccentColor()
-                let accent = sys.color
-                let hselFg = sys.isLight ? rgb(0x0D, 0x11, 0x17) : .white
-                let hselMuted = sys.isLight ? rgb(0x1E, 0x26, 0x30, 0.88) : rgb(0xE8, 0xE8, 0xE8, 0.92)
-                let (cBg, cBd, cFg) = makeChip(accent, dark: true)
-                return PreviewThemeTokens(
-                    bgTop: rgb(0x2F, 0x2F, 0x2F),
-                    bgBot: rgb(0x27, 0x27, 0x27),
-                    borderSolid: rgb(0x45, 0x45, 0x45),
-                    rim: Color.white.opacity(0.11),
-                    divider: Color.white.opacity(0.11),
-                    hoverFill: Color.white.opacity(0.08),
-                    hoverBorder: Color.white.opacity(0.10),
-                    vsel: Color.white.opacity(0.11),
-                    accent: accent,
-                    hselFg: hselFg,
-                    hselMuted: hselMuted,
-                    text: rgb(0xF5, 0xF5, 0xF5),
-                    muted: rgb(0xB0, 0xB0, 0xB0),
-                    comment: rgb(0x92, 0x92, 0x92),
-                    chipBg: cBg,
-                    chipBorder: cBd,
-                    chipText: cFg,
-                    sheenAlpha: 0.20
-                )
-            }
-        } else {
-            switch themeId {
-            case "slate":
-                let accent = rgb(0x25, 0x63, 0xEB)
-                let (cBg, cBd, cFg) = makeChip(accent, dark: false)
-                return PreviewThemeTokens(
-                    bgTop: rgb(0xF8, 0xFB, 0xFF),
-                    bgBot: rgb(0xEB, 0xF2, 0xFA),
-                    borderSolid: rgb(0xC4, 0xD4, 0xE8),
-                    rim: Color.white.opacity(0.88),
-                    divider: rgb(0x1E, 0x3A, 0x5F, 0.10),
-                    hoverFill: rgb(0x1E, 0x3A, 0x5F, 0.06),
-                    hoverBorder: rgb(0x25, 0x63, 0xEB, 0.18),
-                    vsel: rgb(0x25, 0x63, 0xEB, 0.11),
-                    accent: accent,
-                    hselFg: .white,
-                    hselMuted: rgb(0xE6, 0xEE, 0xFF, 0.92),
-                    text: rgb(0x0F, 0x17, 0x2A),
-                    muted: rgb(0x47, 0x55, 0x69),
-                    comment: rgb(0x64, 0x74, 0x8B),
-                    chipBg: cBg,
-                    chipBorder: cBd,
-                    chipText: cFg,
-                    sheenAlpha: 0.28
-                )
-            case "nord":
-                let accent = rgb(0x5E, 0x81, 0xAC)
-                let (cBg, cBd, cFg) = makeChip(accent, dark: false)
-                return PreviewThemeTokens(
-                    bgTop: rgb(0xF5, 0xF7, 0xFA),
-                    bgBot: rgb(0xE5, 0xE9, 0xF0),
-                    borderSolid: rgb(0xC8, 0xD0, 0xDC),
-                    rim: Color.white.opacity(0.88),
-                    divider: rgb(0x2E, 0x34, 0x40, 0.10),
-                    hoverFill: rgb(0x2E, 0x34, 0x40, 0.06),
-                    hoverBorder: rgb(0x5E, 0x81, 0xAC, 0.22),
-                    vsel: rgb(0x5E, 0x81, 0xAC, 0.13),
-                    accent: accent,
-                    hselFg: .white,
-                    hselMuted: rgb(0xE5, 0xEB, 0xF2, 0.92),
-                    text: rgb(0x2E, 0x34, 0x40),
-                    muted: rgb(0x4C, 0x56, 0x6A),
-                    comment: rgb(0x6B, 0x76, 0x8B),
-                    chipBg: cBg,
-                    chipBorder: cBd,
-                    chipText: cFg,
-                    sheenAlpha: 0.28
-                )
-            case "paper":
-                let accent = rgb(0xB4, 0x53, 0x09)
-                let (cBg, cBd, cFg) = makeChip(accent, dark: false)
-                return PreviewThemeTokens(
-                    bgTop: rgb(0xFB, 0xF8, 0xF1),
-                    bgBot: rgb(0xF2, 0xEC, 0xE0),
-                    borderSolid: rgb(0xDC, 0xD2, 0xC0),
-                    rim: rgb(0xFF, 0xFD, 0xF8, 0.92),
-                    divider: rgb(0x44, 0x40, 0x3C, 0.11),
-                    hoverFill: rgb(0x44, 0x40, 0x3C, 0.06),
-                    hoverBorder: rgb(0xB4, 0x53, 0x09, 0.18),
-                    vsel: rgb(0xB4, 0x53, 0x09, 0.11),
-                    accent: accent,
-                    hselFg: .white,
-                    hselMuted: rgb(0xFC, 0xEE, 0xE2, 0.92),
-                    text: rgb(0x1C, 0x19, 0x17),
-                    muted: rgb(0x57, 0x53, 0x4E),
-                    comment: rgb(0x78, 0x71, 0x6C),
-                    chipBg: cBg,
-                    chipBorder: cBd,
-                    chipText: cFg,
-                    sheenAlpha: 0.28
-                )
-            case "ink":
-                let accent = rgb(0x00, 0x5F, 0xB8)
-                let (cBg, cBd, cFg) = makeChip(accent, dark: false)
-                return PreviewThemeTokens(
-                    bgTop: .white,
-                    bgBot: rgb(0xF5, 0xF5, 0xF5),
-                    borderSolid: rgb(0xB8, 0xB8, 0xB8),
-                    rim: .white,
-                    divider: Color.black.opacity(0.14),
-                    hoverFill: Color.black.opacity(0.08),
-                    hoverBorder: Color.black.opacity(0.22),
-                    vsel: rgb(0x00, 0x5F, 0xB8, 0.13),
-                    accent: accent,
-                    hselFg: .white,
-                    hselMuted: rgb(0xE5, 0xF0, 0xFA, 0.94),
-                    text: .black,
-                    muted: rgb(0x3D, 0x3D, 0x3D),
-                    comment: rgb(0x59, 0x59, 0x59),
-                    chipBg: cBg,
-                    chipBorder: cBd,
-                    chipText: cFg,
-                    sheenAlpha: 0.28
-                )
-            default:
-                let sys = systemAccentColor()
-                let accent = sys.color
-                let hselFg = sys.isLight ? rgb(0x0D, 0x11, 0x17) : .white
-                let hselMuted = sys.isLight ? rgb(0x1E, 0x26, 0x30, 0.88) : rgb(0xE8, 0xE8, 0xE8, 0.92)
-                let (cBg, cBd, cFg) = makeChip(accent, dark: false)
-                return PreviewThemeTokens(
-                    bgTop: .white,
-                    bgBot: rgb(0xF4, 0xF4, 0xF4),
-                    borderSolid: rgb(0xD6, 0xD6, 0xD6),
-                    rim: Color.white.opacity(0.90),
-                    divider: Color.black.opacity(0.09),
-                    hoverFill: Color.black.opacity(0.05),
-                    hoverBorder: Color.black.opacity(0.08),
-                    vsel: accent.opacity(0.12),
-                    accent: accent,
-                    hselFg: hselFg,
-                    hselMuted: hselMuted,
-                    text: rgb(0x1A, 0x1A, 0x1A),
-                    muted: rgb(0x5F, 0x5F, 0x5F),
-                    comment: rgb(0x7A, 0x7A, 0x7A),
-                    chipBg: cBg,
-                    chipBorder: cBd,
-                    chipText: cFg,
-                    sheenAlpha: 0.28
-                )
-            }
-        }
-    }
-}
-
-struct PreviewDensityMetrics {
-    let padX: CGFloat
-    let padY: CGFloat
-    let pillPX: CGFloat
-    let pillPY: CGFloat
-    let pillGap: CGFloat
-    let rowGapV: CGFloat
-    let rowHAdd: CGFloat
-    let popupRadius: CGFloat
-    let pillRadius: CGFloat
-    let lblTxtGapH: CGFloat
-    let lblTxtGapV: CGFloat
-    let cmtGapH: CGFloat
-    let chipPX: CGFloat
-    let chipGap: CGFloat
-    let accentBarW: CGFloat
-    let vertBarRatio: CGFloat
-
-    static func resolve(_ density: String) -> PreviewDensityMetrics {
-        if density == "compact" {
-            return PreviewDensityMetrics(
-                padX: 8,
-                padY: 6,
-                pillPX: 6,
-                pillPY: 2,
-                pillGap: 3,
-                rowGapV: 1,
-                rowHAdd: 7,
-                popupRadius: 8,
-                pillRadius: 4,
-                lblTxtGapH: 4,
-                lblTxtGapV: 5,
-                cmtGapH: 4,
-                chipPX: 4,
-                chipGap: 3,
-                accentBarW: 3,
-                vertBarRatio: 0.56
-            )
-        }
-        return PreviewDensityMetrics(
-            padX: 12,
-            padY: 9,
-            pillPX: 9,
-            pillPY: 4,
-            pillGap: 5,
-            rowGapV: 2,
-            rowHAdd: 12,
-            popupRadius: 10,
-            pillRadius: 6,
-            lblTxtGapH: 5,
-            lblTxtGapV: 7,
-            cmtGapH: 5,
-            chipPX: 6,
-            chipGap: 4,
-            accentBarW: 3,
-            vertBarRatio: 0.56
-        )
-    }
-}
-
 struct ResolvedAppMeta {
     let displayName: String
     let icon: NSImage?
     let isWindowsExe: Bool
+}
+
+/// Isolated hover state so hovering a theme swatch never recomputes the full SettingsView.
+final class ThemeHoverState: ObservableObject {
+    @Published var hoveredThemeId: String? = nil
 }
 
 // MARK: - ViewModel
@@ -659,12 +449,13 @@ struct ResolvedAppMeta {
 final class SettingsViewModel: ObservableObject {
     @Published var selectedSection: SettingsSection = .appearance
     @Published var previewBackdrop: PreviewBackdrop = .wallpaper
+    @Published var previewAppearance: PreviewAppearance = .system
     @Published var previewSelectedIndex: Int = 0
-    @Published var hoveredThemeId: String? = nil
     @Published var config: JyutConfig
     @Published var customWords: CustomWordsFile
     @Published var statusMessage: String = ""
-    @Published var wordStatusMessage: String = ""
+    @Published var loadErrorBanner: String? = nil
+
     @Published var newAppId: String = ""
     @Published var appSearch: String = ""
     @Published var wordSearch: String = ""
@@ -679,6 +470,7 @@ final class SettingsViewModel: ObservableObject {
     @Published var showAdvancedOAuth: Bool = false
     @Published var gdriveClientId: String = ""
     @Published var gdriveClientSecret: String = ""
+    @Published var deviceIdDraft: String = "mac-main"
     @Published var isBusy: Bool = false
     @Published var lastSyncText: String = "尚未同步"
 
@@ -686,18 +478,42 @@ final class SettingsViewModel: ObservableObject {
     @Published var userDbSearch: String = ""
     @Published var userDbFilter: UserDbFilter = .all
     @Published var userDbEntries: [UserDbRow] = []
+    @Published var isLoadingUserDb: Bool = false
     @Published var showClearConfirm: Bool = false
 
     @Published var checkingUpdate: Bool = false
     @Published var updateInfo: UpdateCheckResult? = nil
-    @Published var updateStatus: String = ""
+    @Published var remoteVersionBadge: String? = nil
+    @Published var remoteReleaseURL: String? = nil
 
     @Published var toast: SettingsToast? = nil
 
+    // Cached filtered lists so SwiftUI body avoids re-filtering/re-sorting or querying NSWorkspace.
+    @Published private(set) var cachedCustomWords: [CustomWordItem] = []
+    @Published private(set) var cachedTotalCustomWordsCount: Int = 0
+    @Published private(set) var cachedFilteredAppIds: [String] = []
+    @Published private(set) var cachedRunningApps: [(name: String, bundleId: String)] = []
+
+    let themeHoverState = ThemeHoverState()
+
     private var toastDismissWorkItem: DispatchWorkItem?
+    private var userDbSearchWorkItem: DispatchWorkItem?
+    private var userDbQueryGeneration: Int = 0
     private var appMetaCache: [String: ResolvedAppMeta] = [:]
     private var syncObserver: NSObjectProtocol?
     private var configObserver: NSObjectProtocol?
+    private var didLoadUserDb: Bool = false
+
+    static let localAppVersion: String = {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+    }()
+
+    private static let syncDateFormatter: DateFormatter = {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "zh_HK")
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return fmt
+    }()
 
     private static let windowsLabels: [String: String] = [
         "windowsterminal.exe": "Windows 終端機",
@@ -716,43 +532,108 @@ final class SettingsViewModel: ObservableObject {
     ]
 
     init() {
-        let cfg = JyutConfig.load()
+        let cfgOutcome = JyutConfig.loadWithStatus()
+        let cwOutcome = CustomWordsFile.loadWithStatus()
+        let cfg = cfgOutcome.value
         config = cfg
-        customWords = CustomWordsFile.load()
+        customWords = cwOutcome.value
         gdriveClientId = cfg.gdrive_client_id ?? ""
         gdriveClientSecret = cfg.gdrive_client_secret ?? ""
+        deviceIdDraft = cfg.device_id
+        loadErrorBanner = Self.combineErrors(cfgOutcome.errorMessage, cwOutcome.errorMessage)
+
+        rebuildCustomWordsCache()
+        rebuildFilteredAppsCache()
+        refreshRunningApps()
         refreshGDriveStatus()
         refreshStats()
-        refreshUserDbEntries()
         refreshLastSyncText()
+        refreshRemoteUpdateBadgeFromDefaults()
+
+        // Defer refreshUserDbEntries() until the user actually selects the .userDb tab.
         syncObserver = NotificationCenter.default.addObserver(
-            forName: Notification.Name("JyutIMEDidSync"),
+            forName: JyutConstants.didSyncNotification,
             object: nil,
             queue: .main
         ) { [weak self] note in
             self?.refreshLastSyncText()
-            self?.reloadFromDisk(showToast: false)
+            self?.reloadFromDisk(showToast: false, notifyEngine: false)
             if let msg = note.object as? String, !msg.isEmpty {
                 self?.statusMessage = msg
                 self?.showToast(msg, kind: .success)
             }
         }
         configObserver = NotificationCenter.default.addObserver(
-            forName: Notification.Name("JyutIMEConfigDidChange"),
+            forName: JyutConstants.configDidChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.reloadFromDisk(showToast: false)
+            self?.reloadFromDisk(showToast: false, notifyEngine: false)
         }
     }
 
     deinit {
         toastDismissWorkItem?.cancel()
+        userDbSearchWorkItem?.cancel()
         if let obs = syncObserver {
             NotificationCenter.default.removeObserver(obs)
         }
         if let obs = configObserver {
             NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    func releaseCaches() {
+        toastDismissWorkItem?.cancel()
+        toastDismissWorkItem = nil
+        userDbSearchWorkItem?.cancel()
+        userDbSearchWorkItem = nil
+        userDbQueryGeneration += 1
+        userDbEntries.removeAll(keepingCapacity: false)
+        appMetaCache.removeAll(keepingCapacity: false)
+        cachedRunningApps.removeAll(keepingCapacity: false)
+        cachedFilteredAppIds.removeAll(keepingCapacity: false)
+        cachedCustomWords.removeAll(keepingCapacity: false)
+        didLoadUserDb = false
+        isLoadingUserDb = false
+        toast = nil
+    }
+
+    private static func combineErrors(_ a: String?, _ b: String?) -> String? {
+        let msgs = [a, b].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return msgs.isEmpty ? nil : msgs.joined(separator: "\n")
+    }
+
+    static func isVersion(_ remote: String, newerThan local: String) -> Bool {
+        func parse(_ raw: String) -> [Int] {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.hasPrefix("v") || s.hasPrefix("V") {
+                s.removeFirst()
+            }
+            let core = s.split(separator: "-", maxSplits: 1).first.map(String.init) ?? s
+            return core.split(separator: ".").map { Int($0) ?? 0 }
+        }
+        let r = parse(remote)
+        let l = parse(local)
+        let n = max(r.count, l.count)
+        for i in 0..<n {
+            let rv = i < r.count ? r[i] : 0
+            let lv = i < l.count ? l[i] : 0
+            if rv != lv { return rv > lv }
+        }
+        return false
+    }
+
+    func refreshRemoteUpdateBadgeFromDefaults() {
+        let defaults = UserDefaults.standard
+        if let remote = defaults.string(forKey: JyutConstants.latestRemoteVersionKey),
+           !remote.isEmpty,
+           Self.isVersion(remote, newerThan: Self.localAppVersion) {
+            remoteVersionBadge = remote
+            remoteReleaseURL = defaults.string(forKey: JyutConstants.latestReleaseUrlKey)
+        } else {
+            remoteVersionBadge = nil
+            remoteReleaseURL = nil
         }
     }
 
@@ -772,19 +653,48 @@ final class SettingsViewModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.8, execute: work)
     }
 
-    func reloadFromDisk(showToast shouldToast: Bool = false) {
-        _ = RustEngine.shared.reloadConfig()
-        _ = RustEngine.shared.reloadCustomWords()
-        let cfg = JyutConfig.load()
+    func reloadFromDisk(showToast shouldToast: Bool = false, notifyEngine: Bool = true) {
+        if notifyEngine {
+            _ = RustEngine.shared.reloadConfig()
+            _ = RustEngine.shared.reloadCustomWords()
+        }
+
+        // Preserve half-edited text fields during background reload notifications.
+        let dirtyClientId = gdriveClientId != (config.gdrive_client_id ?? "")
+        let dirtyClientSecret = gdriveClientSecret != (config.gdrive_client_secret ?? "")
+        let dirtyDeviceId = deviceIdDraft != config.device_id
+
+        let cfgOutcome = JyutConfig.loadWithStatus()
+        let cwOutcome = CustomWordsFile.loadWithStatus()
+        let cfg = cfgOutcome.value
         config = cfg
-        customWords = CustomWordsFile.load()
-        gdriveClientId = cfg.gdrive_client_id ?? ""
-        gdriveClientSecret = cfg.gdrive_client_secret ?? ""
+        customWords = cwOutcome.value
+        if !dirtyClientId {
+            gdriveClientId = cfg.gdrive_client_id ?? ""
+        }
+        if !dirtyClientSecret {
+            gdriveClientSecret = cfg.gdrive_client_secret ?? ""
+        }
+        if !dirtyDeviceId {
+            deviceIdDraft = cfg.device_id
+        }
+
+        if let err = Self.combineErrors(cfgOutcome.errorMessage, cwOutcome.errorMessage) {
+            loadErrorBanner = err
+            showToast(err, kind: .error)
+        }
+
+        rebuildCustomWordsCache()
+        rebuildFilteredAppsCache()
+        refreshRunningApps()
         refreshGDriveStatus()
         refreshStats()
-        refreshUserDbEntries()
+        if selectedSection == .userDb && didLoadUserDb {
+            refreshUserDbEntries(immediate: true)
+        }
         refreshLastSyncText()
-        if shouldToast {
+        refreshRemoteUpdateBadgeFromDefaults()
+        if shouldToast && loadErrorBanner == nil {
             showToast("已重新載入設定與詞庫。", kind: .success)
         }
     }
@@ -800,18 +710,45 @@ final class SettingsViewModel: ObservableObject {
         stats = RustEngine.shared.userdbStats()
     }
 
-    func refreshUserDbEntries() {
+    func ensureUserDbLoaded() {
+        refreshStats()
+        if !didLoadUserDb {
+            didLoadUserDb = true
+            refreshUserDbEntries(immediate: true)
+        }
+    }
+
+    func refreshUserDbEntries(immediate: Bool = false) {
+        userDbSearchWorkItem?.cancel()
+        didLoadUserDb = true
         let q = userDbSearch.trimmingCharacters(in: .whitespacesAndNewlines)
-        userDbEntries = RustEngine.shared.listUserDbEntries(
-            query: q,
-            filterBigram: userDbFilter.filterBigramArg
-        )
+        let filter = userDbFilter.filterBigramArg
+        userDbQueryGeneration += 1
+        let gen = userDbQueryGeneration
+        isLoadingUserDb = true
+
+        let work = DispatchWorkItem { [weak self] in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let rows = RustEngine.shared.listUserDbEntries(query: q, filterBigram: filter)
+                DispatchQueue.main.async {
+                    guard let self = self, self.userDbQueryGeneration == gen else { return }
+                    self.userDbEntries = rows
+                    self.isLoadingUserDb = false
+                }
+            }
+        }
+        userDbSearchWorkItem = work
+        if immediate {
+            DispatchQueue.main.async(execute: work)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+        }
     }
 
     func removeUserDbEntry(_ row: UserDbRow) {
         if RustEngine.shared.removeUserDbEntry(rawKey: row.raw_key) {
             refreshStats()
-            refreshUserDbEntries()
+            refreshUserDbEntries(immediate: true)
             showToast("已忘記「\(row.text)」（寫入墓碑防復活）。", kind: .info)
         } else {
             showToast("無法刪除「\(row.text)」。", kind: .error)
@@ -821,7 +758,7 @@ final class SettingsViewModel: ObservableObject {
     func clearLearningHistory() {
         if RustEngine.shared.clearUserDb() {
             refreshStats()
-            refreshUserDbEntries()
+            refreshUserDbEntries(immediate: true)
             statusMessage = "已清除本機學習紀錄。"
             showToast("已清除本機學習紀錄。", kind: .info)
         } else {
@@ -832,34 +769,39 @@ final class SettingsViewModel: ObservableObject {
     func checkForUpdates() {
         guard !checkingUpdate else { return }
         checkingUpdate = true
-        updateStatus = "正在檢查最新版本…"
         DispatchQueue.global(qos: .userInitiated).async {
             let result = RustEngine.shared.checkUpdates()
             DispatchQueue.main.async {
                 self.checkingUpdate = false
                 if let err = result.error, !err.isEmpty {
-                    self.updateStatus = err
                     self.showToast(err, kind: .error)
                     return
                 }
                 self.updateInfo = result
-                let current = result.current_version ?? "0.5.0"
+                let current = result.current_version ?? Self.localAppVersion
                 let latest = result.latest_version ?? current
+                let defaults = UserDefaults.standard
+                defaults.set(Date().timeIntervalSince1970, forKey: JyutConstants.lastUpdateCheckAtKey)
                 if result.has_update {
-                    let msg = "發現新版本 v\(latest)（目前 v\(current)）"
-                    self.updateStatus = msg
-                    self.showToast(msg, kind: .info)
+                    defaults.set(latest, forKey: JyutConstants.latestRemoteVersionKey)
+                    if let url = result.release_url, !url.isEmpty {
+                        defaults.set(url, forKey: JyutConstants.latestReleaseUrlKey)
+                    }
+                    self.refreshRemoteUpdateBadgeFromDefaults()
+                    self.showToast("發現新版本 v\(latest)（目前 v\(current)）。", kind: .info)
                 } else {
-                    let msg = "目前已是最新版本 v\(current)。"
-                    self.updateStatus = msg
-                    self.showToast(msg, kind: .success)
+                    defaults.removeObject(forKey: JyutConstants.latestRemoteVersionKey)
+                    defaults.removeObject(forKey: JyutConstants.latestReleaseUrlKey)
+                    self.refreshRemoteUpdateBadgeFromDefaults()
+                    self.showToast("目前已是最新版本 v\(current)。", kind: .success)
                 }
             }
         }
     }
 
     func openReleasePage() {
-        guard let raw = updateInfo?.release_url,
+        let raw = updateInfo?.release_url ?? remoteReleaseURL
+        guard let raw = raw,
               let url = URL(string: raw),
               let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http" else {
@@ -869,25 +811,43 @@ final class SettingsViewModel: ObservableObject {
     }
 
     func refreshLastSyncText() {
-        let ts = UserDefaults.standard.double(forKey: "lastSyncAt")
+        let ts = UserDefaults.standard.double(forKey: JyutConstants.lastSyncAtKey)
         if ts <= 0 {
             lastSyncText = "尚未同步"
             return
         }
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "zh_HK")
-        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        lastSyncText = fmt.string(from: Date(timeIntervalSince1970: ts))
+        lastSyncText = Self.syncDateFormatter.string(from: Date(timeIntervalSince1970: ts))
     }
 
-    func save(toastMessage: String? = nil) {
+    @discardableResult
+    func save(toastMessage: String? = nil) -> Bool {
         let cid = gdriveClientId.trimmingCharacters(in: .whitespacesAndNewlines)
         let sec = gdriveClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dev = deviceIdDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         config.gdrive_client_id = cid.isEmpty ? nil : cid
         config.gdrive_client_secret = sec.isEmpty ? nil : sec
-        config.save()
+        config.device_id = dev.isEmpty ? "mac-main" : dev
+        deviceIdDraft = config.device_id
+
+        guard config.save() else {
+            showToast("儲存設定失敗，請檢查檔案權限或磁碟空間。", kind: .error)
+            return false
+        }
         if let msg = toastMessage {
             showToast(msg, kind: .success)
+        }
+        return true
+    }
+
+    func commitPendingSyncDraftsIfDirty() {
+        let cid = gdriveClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sec = gdriveClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dev = deviceIdDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextCid = cid.isEmpty ? nil : cid
+        let nextSec = sec.isEmpty ? nil : sec
+        let nextDev = dev.isEmpty ? "mac-main" : dev
+        if nextCid != config.gdrive_client_id || nextSec != config.gdrive_client_secret || nextDev != config.device_id {
+            save()
         }
     }
 
@@ -901,7 +861,7 @@ final class SettingsViewModel: ObservableObject {
             return
         }
         let sec = gdriveClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        save()
+        guard save() else { return }
         isBusy = true
         statusMessage = "正在開啟瀏覽器進行 Google 授權…"
         DispatchQueue.global(qos: .userInitiated).async {
@@ -937,13 +897,14 @@ final class SettingsViewModel: ObservableObject {
         if panel.runModal() == .OK, let url = panel.url {
             config.sync_dir = url.path
             let msg = "已設定同步資料夾：\(url.lastPathComponent)"
-            save(toastMessage: msg)
-            statusMessage = msg
+            if save(toastMessage: msg) {
+                statusMessage = msg
+            }
         }
     }
 
     func syncNow() {
-        save()
+        guard save() else { return }
         isBusy = true
         statusMessage = "正在背景同步資料…"
         DispatchQueue.global(qos: .userInitiated).async {
@@ -952,9 +913,9 @@ final class SettingsViewModel: ObservableObject {
                 self.isBusy = false
                 self.statusMessage = summary.message
                 if summary.ok {
-                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "lastSyncAt")
+                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: JyutConstants.lastSyncAtKey)
                     self.refreshLastSyncText()
-                    self.reloadFromDisk(showToast: false)
+                    self.reloadFromDisk(showToast: false, notifyEngine: false)
                     self.showToast(summary.message, kind: .success)
                 } else {
                     self.showToast(summary.message, kind: .error)
@@ -976,18 +937,15 @@ final class SettingsViewModel: ObservableObject {
 
     // MARK: Custom Words
 
-    func activeCustomWords() -> [CustomWordItem] {
+    func rebuildCustomWordsCache() {
         let q = wordSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return customWords.entries
-            .filter { !$0.deleted }
+        let active = customWords.entries.filter { !$0.deleted }
+        cachedTotalCustomWordsCount = active.count
+        cachedCustomWords = active
             .filter {
                 q.isEmpty || $0.code.lowercased().contains(q) || $0.text.lowercased().contains(q)
             }
-            .sorted { ($0.code, $0.text) < ($1.code, $1.text) }
-    }
-
-    func totalCustomWordsCount() -> Int {
-        customWords.entries.filter { !$0.deleted }.count
+            .sorted { ($0.code.lowercased(), $0.text) < ($1.code.lowercased(), $1.text) }
     }
 
     func beginEditWord(_ item: CustomWordItem) {
@@ -1009,42 +967,63 @@ final class SettingsViewModel: ObservableObject {
             showToast("請同時輸入編碼與詞語。", kind: .error)
             return
         }
+        guard !code.contains(where: \.isWhitespace) else {
+            showToast("編碼不可包含空白字元。", kind: .error)
+            return
+        }
         let now = Int64(Date().timeIntervalSince1970)
         if let orig = editingOriginal,
-           orig.code.lowercased() != code || orig.text != text,
-           let oldIdx = customWords.entries.firstIndex(where: { $0.code == orig.code && $0.text == orig.text }) {
-            customWords.entries[oldIdx].deleted = true
-            customWords.entries[oldIdx].updated_at = now
+           orig.code.lowercased() != code || orig.text != text {
+            for idx in customWords.entries.indices
+            where customWords.entries[idx].code.lowercased() == orig.code.lowercased()
+                && customWords.entries[idx].text == orig.text {
+                customWords.entries[idx].deleted = true
+                customWords.entries[idx].updated_at = now
+            }
         }
         if let idx = customWords.entries.firstIndex(where: { $0.code.lowercased() == code && $0.text == text }) {
+            customWords.entries[idx].code = code
             customWords.entries[idx].deleted = false
             customWords.entries[idx].updated_at = now
         } else {
             customWords.entries.append(CustomWordItem(code: code, text: text, weight: 500_000, updated_at: now, deleted: false))
         }
         let wasEditing = editingOriginal != nil
+        guard customWords.save() else {
+            showToast("儲存自訂詞條失敗，請檢查檔案權限或磁碟空間。", kind: .error)
+            return
+        }
         editingOriginal = nil
         newWordCode = ""
         newWordText = ""
-        customWords.save()
+        rebuildCustomWordsCache()
         refreshStats()
-        let msg = wasEditing ? "已更新詞條「\(text)」。" : "已新增詞條「\(text)」。"
-        wordStatusMessage = msg
-        showToast(msg, kind: .success)
+        showToast(wasEditing ? "已更新詞條「\(text)」。" : "已新增詞條「\(text)」。", kind: .success)
     }
 
     func removeCustomWord(_ item: CustomWordItem) {
         let now = Int64(Date().timeIntervalSince1970)
-        if let idx = customWords.entries.firstIndex(where: { $0.code == item.code && $0.text == item.text }) {
+        let targetCode = item.code.lowercased()
+        var found = false
+        for idx in customWords.entries.indices
+        where customWords.entries[idx].code.lowercased() == targetCode
+            && customWords.entries[idx].text == item.text {
             customWords.entries[idx].deleted = true
             customWords.entries[idx].updated_at = now
-            customWords.save()
-            refreshStats()
-            if editingOriginal?.id == item.id {
-                cancelEditWord()
-            }
-            showToast("已刪除詞條「\(item.text)」。", kind: .info)
+            found = true
         }
+        guard found else { return }
+        guard customWords.save() else {
+            showToast("刪除自訂詞條失敗，請檢查檔案權限或磁碟空間。", kind: .error)
+            return
+        }
+        rebuildCustomWordsCache()
+        refreshStats()
+        if let orig = editingOriginal,
+           orig.code.lowercased() == targetCode && orig.text == item.text {
+            cancelEditWord()
+        }
+        showToast("已刪除詞條「\(item.text)」。", kind: .info)
     }
 
     func exportCustomWordsTSV() {
@@ -1055,20 +1034,50 @@ final class SettingsViewModel: ObservableObject {
         if panel.runModal() == .OK, let url = panel.url {
             let lines = customWords.entries
                 .filter { !$0.deleted }
-                .sorted { ($0.code, $0.text) < ($1.code, $1.text) }
+                .sorted { ($0.code.lowercased(), $0.text) < ($1.code.lowercased(), $1.text) }
                 .map { "\($0.code)\t\($0.text)\t\($0.weight)" }
             let body = lines.joined(separator: "\n") + "\n"
             do {
                 try body.write(to: url, atomically: true, encoding: .utf8)
-                let msg = "已匯出 \(lines.count) 筆詞條至 \(url.lastPathComponent)。"
-                wordStatusMessage = msg
-                showToast(msg, kind: .success)
+                showToast("已匯出 \(lines.count) 筆詞條至 \(url.lastPathComponent)。", kind: .success)
             } catch {
-                let msg = "匯出失敗：\(error.localizedDescription)"
-                wordStatusMessage = msg
-                showToast(msg, kind: .error)
+                showToast("匯出失敗：\(error.localizedDescription)", kind: .error)
             }
         }
+    }
+
+    private static func parseCSVRow(_ line: String) -> [String] {
+        var fields: [String] = []
+        var current = ""
+        var inQuotes = false
+        var idx = line.startIndex
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if inQuotes {
+                if ch == "\"" {
+                    let next = line.index(after: idx)
+                    if next < line.endIndex && line[next] == "\"" {
+                        current.append("\"")
+                        idx = line.index(after: next)
+                        continue
+                    } else {
+                        inQuotes = false
+                    }
+                } else {
+                    current.append(ch)
+                }
+            } else if ch == "\"" && current.isEmpty {
+                inQuotes = true
+            } else if ch == "," {
+                fields.append(current)
+                current = ""
+            } else {
+                current.append(ch)
+            }
+            idx = line.index(after: idx)
+        }
+        fields.append(current)
+        return fields
     }
 
     func importCustomWordsTSV() {
@@ -1078,22 +1087,55 @@ final class SettingsViewModel: ObservableObject {
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.tabSeparatedText, .plainText, .commaSeparatedText]
         panel.prompt = "匯入"
-        guard panel.runModal() == .OK, let url = panel.url,
-              let content = try? String(contentsOf: url, encoding: .utf8) else { return }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let content: String
+        do {
+            content = try String(contentsOf: url, encoding: .utf8)
+        } catch {
+            showToast("無法讀取檔案（請確認為 UTF-8 編碼）：\(error.localizedDescription)", kind: .error)
+            return
+        }
+
         let now = Int64(Date().timeIntervalSince1970)
         var imported = 0
-        for rawLine in content.split(whereSeparator: \.isNewline) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            let parts = line.contains("\t")
-                ? line.split(separator: "\t").map(String.init)
-                : line.split(separator: ",").map(String.init)
-            guard parts.count >= 2 else { continue }
-            let code = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
-            let text = parts[1].trimmingCharacters(in: .whitespaces)
-            let weight = (parts.count >= 3 ? Int(parts[2].trimmingCharacters(in: .whitespaces)) : nil) ?? 500_000
-            guard !code.isEmpty && !text.isEmpty else { continue }
+        var skipped = 0
+        for rawLine in content.components(separatedBy: .newlines) {
+            let trimmedLine = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedLine.isEmpty || trimmedLine.hasPrefix("#") { continue }
+            let parts: [String]
+            if rawLine.contains("\t") {
+                parts = rawLine.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            } else {
+                parts = Self.parseCSVRow(rawLine)
+            }
+            guard parts.count >= 2 else {
+                skipped += 1
+                continue
+            }
+            let code = parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let text = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !code.isEmpty && !text.isEmpty && !code.contains(where: \.isWhitespace) else {
+                skipped += 1
+                continue
+            }
+            let weight: Int
+            if parts.count >= 3 {
+                let rawW = parts[2].trimmingCharacters(in: .whitespacesAndNewlines)
+                if rawW.isEmpty {
+                    weight = 500_000
+                } else if let parsed = Int(rawW), parsed > 0 {
+                    weight = parsed
+                } else {
+                    skipped += 1
+                    continue
+                }
+            } else {
+                weight = 500_000
+            }
+
             if let idx = customWords.entries.firstIndex(where: { $0.code.lowercased() == code && $0.text == text }) {
+                customWords.entries[idx].code = code
                 customWords.entries[idx].deleted = false
                 customWords.entries[idx].weight = weight
                 customWords.entries[idx].updated_at = now
@@ -1102,11 +1144,26 @@ final class SettingsViewModel: ObservableObject {
             }
             imported += 1
         }
-        customWords.save()
+
+        if imported == 0 {
+            let msg = skipped > 0
+                ? "匯入未新增任何有效詞條（略過 \(skipped) 行格式錯誤資料）。"
+                : "匯入未新增任何有效詞條。"
+            showToast(msg, kind: .warning)
+            return
+        }
+
+        guard customWords.save() else {
+            showToast("儲存匯入詞條失敗，請檢查檔案權限或磁碟空間。", kind: .error)
+            return
+        }
+        rebuildCustomWordsCache()
         refreshStats()
-        let msg = "已成功匯入 \(imported) 筆自訂詞條。"
-        wordStatusMessage = msg
-        showToast(msg, kind: .success)
+        if skipped > 0 {
+            showToast("已成功匯入 \(imported) 筆自訂詞條（略過 \(skipped) 行格式錯誤資料）。", kind: .warning)
+        } else {
+            showToast("已成功匯入 \(imported) 筆自訂詞條。", kind: .success)
+        }
     }
 
     // MARK: Per-App Defaults
@@ -1136,9 +1193,9 @@ final class SettingsViewModel: ObservableObject {
         return meta
     }
 
-    func filteredAppIds() -> [String] {
+    func rebuildFilteredAppsCache() {
         let q = appSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return config.app_options.keys
+        cachedFilteredAppIds = config.app_options.keys
             .filter { id in
                 if q.isEmpty { return true }
                 let meta = resolveAppMeta(id)
@@ -1154,29 +1211,48 @@ final class SettingsViewModel: ObservableObject {
             }
     }
 
+    func refreshRunningApps() {
+        var seen = Set<String>()
+        var result: [(name: String, bundleId: String)] = []
+        for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+            guard let bid = app.bundleIdentifier, let name = app.localizedName else { continue }
+            if seen.insert(bid).inserted {
+                result.append((name, bid))
+            }
+        }
+        result.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        cachedRunningApps = result
+    }
+
     func addApp(_ rawId: String) {
         let trimmed = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         config.app_options[trimmed] = AppOptionConfig(ascii_mode: true)
         newAppId = ""
         let meta = resolveAppMeta(trimmed)
+        rebuildFilteredAppsCache()
         save(toastMessage: "已加入「\(meta.displayName)」預設英文規則。")
     }
 
     func removeApp(_ id: String) {
         let meta = resolveAppMeta(id)
         config.app_options.removeValue(forKey: id)
+        rebuildFilteredAppsCache()
         save(toastMessage: "已移除「\(meta.displayName)」規則。")
     }
+}
 
-    func runningApps() -> [(name: String, bundleId: String)] {
-        NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular }
-            .compactMap { app -> (String, String)? in
-                guard let bid = app.bundleIdentifier, let name = app.localizedName else { return nil }
-                return (name, bid)
-            }
-            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+// MARK: - Window Drag Strip
+
+private struct WindowDragArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        DragHostingNSView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class DragHostingNSView: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
     }
 }
 
@@ -1321,6 +1397,41 @@ private struct StatusPill: View {
     }
 }
 
+private struct ErrorBannerView: View {
+    let message: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(Color(red: 0.90, green: 0.28, blue: 0.26))
+            Text(message)
+                .font(.system(size: 12))
+                .foregroundColor(.primary)
+                .lineLimit(3)
+            Spacer(minLength: 8)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 13))
+                    .foregroundColor(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("關閉錯誤提示")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(red: 0.90, green: 0.28, blue: 0.26).opacity(0.12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(Color(red: 0.90, green: 0.28, blue: 0.26).opacity(0.32), lineWidth: 0.8)
+                )
+        )
+    }
+}
+
 private struct PageHeader<Accessory: View>: View {
     let title: String
     let subtitle: String
@@ -1428,6 +1539,7 @@ private struct SearchFieldBar: View {
                         .foregroundColor(.secondary)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("清除搜尋")
             }
         }
         .padding(.horizontal, 10)
@@ -1496,9 +1608,38 @@ private struct KpiStatCard: View {
     }
 }
 
+private struct ThemeSwatchStrip: View {
+    @ObservedObject var hoverState: ThemeHoverState
+    let selectedThemeId: String
+    let isDark: Bool
+    let onSelect: (JyutThemePreset) -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ForEach(JyutThemePreset.allCases) { preset in
+                ThemeSwatchCard(
+                    preset: preset,
+                    isSelected: selectedThemeId == preset.rawValue,
+                    isDark: isDark,
+                    isHovered: hoverState.hoveredThemeId == preset.rawValue,
+                    onHoverChange: { hovering in
+                        if hovering {
+                            hoverState.hoveredThemeId = preset.rawValue
+                        } else if hoverState.hoveredThemeId == preset.rawValue {
+                            hoverState.hoveredThemeId = nil
+                        }
+                    },
+                    action: {
+                        onSelect(preset)
+                    }
+                )
+            }
+        }
+    }
+}
+
 private struct ThemeSwatchCard: View {
-    let themeId: String
-    let label: String
+    let preset: JyutThemePreset
     let isSelected: Bool
     let isDark: Bool
     let isHovered: Bool
@@ -1506,34 +1647,34 @@ private struct ThemeSwatchCard: View {
     let action: () -> Void
 
     var body: some View {
-        let tok = PreviewThemeTokens.resolve(themeId: themeId, isDark: isDark)
+        let palette = JyutThemeTokens.resolve(preset: preset, isDark: isDark)
         Button(action: action) {
             VStack(spacing: 6) {
                 ZStack(alignment: .topTrailing) {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(
                             LinearGradient(
-                                colors: [tok.bgTop, tok.bgBot],
+                                colors: [palette.bgTopColor, palette.bgBotColor],
                                 startPoint: .top,
                                 endPoint: .bottom
                             )
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(tok.borderSolid, lineWidth: 1)
+                                .stroke(palette.borderSolidColor, lineWidth: 1)
                         )
                         .overlay(
                             HStack(spacing: 5) {
                                 Text("JY")
                                     .font(.system(size: 10, weight: .semibold))
-                                    .foregroundColor(tok.hselFg)
+                                    .foregroundColor(palette.hselFgColor)
                                     .frame(width: 32, height: 15)
                                     .background(
                                         RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                                            .fill(tok.accent)
+                                            .fill(palette.accentColor)
                                     )
                                 RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                    .fill(tok.text.opacity(0.35))
+                                    .fill(palette.textColor.opacity(0.35))
                                     .frame(height: 6)
                             }
                             .padding(.horizontal, 7)
@@ -1549,7 +1690,7 @@ private struct ThemeSwatchCard: View {
                     }
                 }
 
-                Text(label)
+                Text(preset.displayName)
                     .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
                     .foregroundColor(isSelected ? .primary : .secondary)
                     .lineLimit(1)
@@ -1611,37 +1752,89 @@ struct SettingsView: View {
     @ObservedObject var vm: SettingsViewModel
     @Environment(\.colorScheme) private var colorScheme
     @FocusState private var sandboxFocused: Bool
+    @FocusState private var wordTextFocused: Bool
 
-    private var isDark: Bool {
-        colorScheme == .dark
+    private var previewIsDark: Bool {
+        switch vm.previewAppearance {
+        case .system: return colorScheme == .dark
+        case .light: return false
+        case .dark: return true
+        }
     }
 
     private var appIcon: NSImage {
         Bundle.main.image(forResource: "JyutIME") ?? NSApp.applicationIconImage
     }
 
-    private var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
+    private var hasNewVersionAvailable: Bool {
+        if let info = vm.updateInfo, info.has_update, let latest = info.latest_version, !latest.isEmpty {
+            return true
+        }
+        return vm.remoteVersionBadge != nil
+    }
+
+    private var availableUpdateVersion: String? {
+        if let info = vm.updateInfo, info.has_update, let latest = info.latest_version, !latest.isEmpty {
+            return latest
+        }
+        return vm.remoteVersionBadge
+    }
+
+    private var showLowContrastWarning: Bool {
+        if vm.previewAppearance == .dark && vm.previewBackdrop == .light && vm.config.candidate_theme == "system" {
+            return true
+        }
+        if vm.previewAppearance == .light && vm.previewBackdrop == .dark && vm.config.candidate_theme == "system" {
+            return true
+        }
+        return false
     }
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
-            HStack(spacing: 14) {
-                sidebar
-                detailPane
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .padding(14)
+        ZStack(alignment: .top) {
+            // Dedicated drag strip along the invisible titlebar area (replaces isMovableByWindowBackground).
+            WindowDragArea()
+                .frame(height: 36)
+                .frame(maxWidth: .infinity)
 
-            if let toast = vm.toast {
-                ToastOverlayView(toast: toast)
-                    .padding(.trailing, 22)
-                    .padding(.bottom, 18)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            ZStack(alignment: .bottomTrailing) {
+                HStack(spacing: 14) {
+                    sidebar
+                    VStack(alignment: .leading, spacing: 10) {
+                        if let err = vm.loadErrorBanner {
+                            ErrorBannerView(message: err) {
+                                vm.loadErrorBanner = nil
+                            }
+                        }
+                        detailPane
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .padding(.top, 38)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 14)
+
+                if let toast = vm.toast {
+                    ToastOverlayView(toast: toast)
+                        .padding(.trailing, 22)
+                        .padding(.bottom, 18)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
         }
         .frame(minWidth: 760, idealWidth: 892, minHeight: 540, idealHeight: 648)
         .jyLiquidGlassBackdrop()
+        .onChange(of: vm.selectedSection) { section in
+            if section != .sync {
+                vm.commitPendingSyncDraftsIfDirty()
+            }
+            if section == .userDb {
+                vm.ensureUserDbLoaded()
+            } else if section == .apps {
+                vm.refreshRunningApps()
+            }
+        }
         .alert("確認清除所有學習紀錄？", isPresented: $vm.showClearConfirm) {
             Button("取消", role: .cancel) {}
             Button("清除紀錄", role: .destructive) {
@@ -1667,7 +1860,7 @@ struct SettingsView: View {
                     HStack(spacing: 5) {
                         Text("JyutIME")
                             .font(.system(size: 15.5, weight: .bold))
-                        StatusPill(text: "v\(appVersion)", tint: .accentColor)
+                        StatusPill(text: "v\(SettingsViewModel.localAppVersion)", tint: .accentColor)
                     }
                     if vm.isBusy {
                         StatusPill(text: "背景處理中", tint: .accentColor, showDot: true)
@@ -1679,7 +1872,7 @@ struct SettingsView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.top, 26)
+            .padding(.top, 14)
             .padding(.bottom, 2)
 
             // 6 Navigation Tabs
@@ -1688,10 +1881,6 @@ struct SettingsView: View {
                     let selected = vm.selectedSection == section
                     Button {
                         vm.selectedSection = section
-                        if section == .userDb {
-                            vm.refreshStats()
-                            vm.refreshUserDbEntries()
-                        }
                     } label: {
                         HStack(spacing: 9) {
                             Image(systemName: section.symbol)
@@ -1725,14 +1914,20 @@ struct SettingsView: View {
                 Divider()
                     .padding(.horizontal, 4)
 
-                Text("詞庫 \(vm.stats.phrases + vm.stats.bigrams) · 自訂 \(vm.totalCustomWordsCount())")
-                    .font(.system(size: 11).monospacedDigit())
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 4)
+                HStack(spacing: 6) {
+                    Text("詞庫 \(vm.stats.phrases + vm.stats.bigrams) · 自訂 \(vm.cachedTotalCustomWordsCount)")
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundColor(.secondary)
+                    Spacer(minLength: 4)
+                    if hasNewVersionAvailable {
+                        StatusPill(text: "有新版本", tint: Color(red: 0.90, green: 0.58, blue: 0.12), showDot: true)
+                    }
+                }
+                .padding(.horizontal, 4)
 
                 HStack(spacing: 6) {
                     Button {
-                        vm.reloadFromDisk(showToast: true)
+                        vm.reloadFromDisk(showToast: true, notifyEngine: true)
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: "arrow.clockwise")
@@ -1766,7 +1961,7 @@ struct SettingsView: View {
                     .disabled(vm.checkingUpdate)
                 }
 
-                if let info = vm.updateInfo, info.has_update, let latest = info.latest_version {
+                if let latest = availableUpdateVersion {
                     Button {
                         vm.openReleasePage()
                     } label: {
@@ -1780,6 +1975,7 @@ struct SettingsView: View {
                     }
                     .jyGlassProminentButton()
                     .controlSize(.small)
+                    .disabled((vm.updateInfo?.release_url ?? vm.remoteReleaseURL) == nil)
                 }
             }
             .padding(.horizontal, 10)
@@ -1822,18 +2018,31 @@ struct SettingsView: View {
 
                 // Live Candidate Preview Studio
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Image(systemName: "lightbulb.fill")
                             .font(.system(size: 12.5))
                             .foregroundColor(.accentColor)
                         Text("即時候選視窗預覽")
                             .font(.system(size: 12.5, weight: .semibold))
                         let layoutLbl = vm.config.candidate_layout == "vertical" ? "直向" : "橫向"
-                        let densityLbl = vm.config.candidate_density == "compact" ? "緊湊" : "舒適"
+                        let densityLbl = JyutDensityPreset.from(name: vm.config.candidate_density).displayName
                         Text("· \(vm.config.font_size) pt · \(layoutLbl) · \(densityLbl)")
                             .font(.system(size: 11.5))
                             .foregroundColor(.secondary)
-                        Spacer()
+                        Spacer(minLength: 4)
+                        Picker("預覽外觀", selection: $vm.previewAppearance) {
+                            ForEach(PreviewAppearance.allCases) { mode in
+                                Text(mode.rawValue).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 170)
+                    }
+
+                    previewStudioStage
+
+                    HStack(spacing: 8) {
                         Picker("預覽背景", selection: $vm.previewBackdrop) {
                             ForEach(PreviewBackdrop.allCases) { bd in
                                 Text(bd.rawValue).tag(bd)
@@ -1842,44 +2051,33 @@ struct SettingsView: View {
                         .pickerStyle(.segmented)
                         .labelsHidden()
                         .frame(width: 222)
-                    }
 
-                    previewStudioStage
+                        Spacer(minLength: 8)
 
-                    HStack {
-                        Spacer()
-                        Text("提示：點擊預覽中的候選詞可切換選取焦點，配色與候選視窗 100% 同步。")
-                            .font(.system(size: 11))
-                            .foregroundColor(.secondary)
-                        Spacer()
+                        if showLowContrastWarning {
+                            Text("提示：目前背景與系統主題對比偏低，建議切換專屬主題或背景。")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color(red: 0.90, green: 0.58, blue: 0.12))
+                        } else {
+                            Text("提示：點擊預覽候選詞可切換焦點，配色與候選視窗共用同一組色彩權杖。")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
                     }
                 }
                 .padding(14)
                 .jyGlassSurfaceCard(cornerRadius: 12)
 
-                // 5 Theme Swatch Cards
+                // 5 Theme Swatch Cards (isolated hover state)
                 GroupSectionHeader(title: "候選視窗主題")
-                HStack(spacing: 8) {
-                    ForEach(JyutConfigNormalization.validThemes, id: \.id) { item in
-                        ThemeSwatchCard(
-                            themeId: item.id,
-                            label: item.label,
-                            isSelected: vm.config.candidate_theme == item.id,
-                            isDark: isDark,
-                            isHovered: vm.hoveredThemeId == item.id,
-                            onHoverChange: { hovering in
-                                if hovering {
-                                    vm.hoveredThemeId = item.id
-                                } else if vm.hoveredThemeId == item.id {
-                                    vm.hoveredThemeId = nil
-                                }
-                            }
-                        ) {
-                            if vm.config.candidate_theme != item.id {
-                                vm.config.candidate_theme = item.id
-                                vm.save(toastMessage: "已切換主題「\(item.label)」。")
-                            }
-                        }
+                ThemeSwatchStrip(
+                    hoverState: vm.themeHoverState,
+                    selectedThemeId: vm.config.candidate_theme,
+                    isDark: previewIsDark
+                ) { preset in
+                    if vm.config.candidate_theme != preset.rawValue {
+                        vm.config.candidate_theme = preset.rawValue
+                        vm.save(toastMessage: "已切換主題「\(preset.displayName)」。")
                     }
                 }
 
@@ -1914,8 +2112,9 @@ struct SettingsView: View {
                             get: { vm.config.candidate_density },
                             set: { vm.config.candidate_density = $0; vm.save() }
                         )) {
-                            Text("舒適").tag("comfortable")
-                            Text("緊湊").tag("compact")
+                            ForEach(JyutDensityPreset.allCases) { preset in
+                                Text(preset.displayName).tag(preset.rawValue)
+                            }
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
@@ -1993,11 +2192,14 @@ struct SettingsView: View {
     }
 
     private var previewStudioStage: some View {
-        let tok = PreviewThemeTokens.resolve(themeId: vm.config.candidate_theme, isDark: isDark)
-        let den = PreviewDensityMetrics.resolve(vm.config.candidate_density)
+        let resolved = JyutThemeTokens.resolveCandidatePalette(
+            themeId: vm.config.candidate_theme,
+            densityId: vm.config.candidate_density,
+            isDark: previewIsDark
+        )
         return ZStack {
-            previewBackdropCanvas(accent: tok.accent)
-            liveCandidatePopupMock(tok: tok, den: den)
+            previewBackdropCanvas(accent: resolved.palette.accentColor)
+            liveCandidatePopupMock(palette: resolved.palette, metrics: resolved.metrics)
                 .padding(.horizontal, 24)
                 .padding(.vertical, 20)
         }
@@ -2015,37 +2217,35 @@ struct SettingsView: View {
         switch vm.previewBackdrop {
         case .dark:
             ZStack {
-                PreviewThemeTokens.rgb(0x16, 0x19, 0x20)
+                Color(nsColor: JyutThemeTokens.hexColor(0x161920))
                 Circle()
-                    .fill(PreviewThemeTokens.rgb(0x2D, 0x37, 0x48, 0.35))
+                    .fill(Color(nsColor: JyutThemeTokens.hexColor(0x2D3748, alpha: 0.35)))
                     .frame(width: 240, height: 240)
                     .offset(x: -140, y: 10)
             }
         case .light:
             ZStack {
-                PreviewThemeTokens.rgb(0xEA, 0xEE, 0xF5)
+                Color(nsColor: JyutThemeTokens.hexColor(0xEAEEF5))
                 Circle()
-                    .fill(PreviewThemeTokens.rgb(0xCB, 0xD5, 0xE1, 0.48))
+                    .fill(Color(nsColor: JyutThemeTokens.hexColor(0xCBD5E1, alpha: 0.48)))
                     .frame(width: 260, height: 260)
                     .offset(x: 150, y: 14)
             }
         case .wallpaper:
             ZStack {
-                isDark
-                    ? PreviewThemeTokens.rgb(0x1A, 0x1F, 0x2E)
-                    : PreviewThemeTokens.rgb(0xDD, 0xE8, 0xF8)
+                Color(nsColor: JyutThemeTokens.hexColor(previewIsDark ? 0x1A1F2E : 0xDDE8F8))
                 Circle()
-                    .fill(accent.opacity(isDark ? 0.52 : 0.44))
+                    .fill(accent.opacity(previewIsDark ? 0.52 : 0.44))
                     .frame(width: 210, height: 210)
                     .blur(radius: 26)
                     .offset(x: -180, y: -22)
                 Circle()
-                    .fill(PreviewThemeTokens.rgb(0x8B, 0x5C, 0xF6, isDark ? 0.48 : 0.38))
+                    .fill(Color(nsColor: JyutThemeTokens.hexColor(0x8B5CF6, alpha: previewIsDark ? 0.48 : 0.38)))
                     .frame(width: 240, height: 240)
                     .blur(radius: 28)
                     .offset(x: 20, y: 48)
                 Circle()
-                    .fill(PreviewThemeTokens.rgb(0x14, 0xB8, 0xA6, isDark ? 0.45 : 0.36))
+                    .fill(Color(nsColor: JyutThemeTokens.hexColor(0x14B8A6, alpha: previewIsDark ? 0.45 : 0.36)))
                     .frame(width: 200, height: 200)
                     .blur(radius: 24)
                     .offset(x: 195, y: -20)
@@ -2053,78 +2253,97 @@ struct SettingsView: View {
         }
     }
 
-    private func liveCandidatePopupMock(tok: PreviewThemeTokens, den: PreviewDensityMetrics) -> some View {
+    private func liveCandidatePopupMock(
+        palette: JyutThemePalette,
+        metrics: JyutDensityMetrics
+    ) -> some View {
         let isVert = vm.config.candidate_layout == "vertical"
         let fontSize = CGFloat(vm.config.font_size)
         let lblSize = max(10, fontSize - 3.5)
         let preSize = max(11.5, fontSize - 1.5)
         let showJp = vm.config.show_jyutping_hint
+        let useGlassRadius: Bool = {
+            if #available(macOS 26.0, *) { return true }
+            return false
+        }()
+        let popupRadius = useGlassRadius ? metrics.popupRadiusGlass : metrics.popupRadiusLegacy
         let items: [(String, String, String)] = vm.config.simplified_chinese
             ? [("1", "唔该", "m goi"), ("2", "唔系", "m hai"), ("3", "唔好", "m hou")]
             : [("1", "唔該", "m goi"), ("2", "唔係", "m hai"), ("3", "唔好", "m hou")]
 
         return VStack(alignment: .leading, spacing: 5) {
-            // Preedit header bar
+            // Preedit header bar with mode chips (including 聯想 chip matching CandidateWindow)
             HStack(spacing: 6) {
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(tok.accent)
-                    .frame(width: den.accentBarW, height: (preSize + 4) * den.vertBarRatio + 4)
+                RoundedRectangle(cornerRadius: metrics.accentBarR, style: .continuous)
+                    .fill(palette.accentColor)
+                    .frame(width: metrics.accentBarW, height: (preSize + 4) * metrics.vertBarRatio + 4)
                 Text("m goi")
                     .font(.system(size: preSize, weight: .semibold))
-                    .foregroundColor(tok.text)
+                    .foregroundColor(palette.textColor)
                 Rectangle()
-                    .fill(tok.accent)
+                    .fill(palette.accentColor)
                     .frame(width: 1.5, height: preSize + 2)
                 if isVert {
                     Spacer(minLength: 10)
                 } else {
                     Spacer().frame(width: 8)
                 }
-                if vm.config.simplified_chinese {
-                    previewMicroChip("簡", tok: tok, den: den)
-                }
-                if !vm.config.full_width_punct {
-                    previewMicroChip("半", tok: tok, den: den)
+                HStack(spacing: metrics.chipGap) {
+                    if vm.config.prediction_enabled {
+                        previewMicroChip("聯想", palette: palette, metrics: metrics)
+                    }
+                    if vm.config.simplified_chinese {
+                        previewMicroChip("簡", palette: palette, metrics: metrics)
+                    }
+                    if !vm.config.full_width_punct {
+                        previewMicroChip("半", palette: palette, metrics: metrics)
+                    }
                 }
             }
 
             Rectangle()
-                .fill(tok.divider)
+                .fill(palette.dividerColor)
                 .frame(height: 1)
 
             if isVert {
-                VStack(alignment: .leading, spacing: den.rowGapV) {
+                VStack(alignment: .leading, spacing: metrics.rowGapV) {
                     ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                         let selected = idx == vm.previewSelectedIndex
                         Button {
                             vm.previewSelectedIndex = idx
                         } label: {
-                            HStack(spacing: den.lblTxtGapV) {
+                            HStack(spacing: 0) {
                                 Text(item.0)
                                     .font(.system(size: lblSize, weight: .semibold).monospacedDigit())
-                                    .foregroundColor(selected ? tok.accent : tok.muted)
+                                    .foregroundColor(selected ? palette.accentColor : palette.mutedColor)
                                     .frame(width: 13, alignment: .leading)
+                                Spacer().frame(width: metrics.lblTxtGapV)
                                 Text(item.1)
                                     .font(.system(size: fontSize))
-                                    .foregroundColor(tok.text)
-                                Spacer(minLength: 16)
+                                    .foregroundColor(palette.textColor)
                                 if showJp {
+                                    Spacer(minLength: metrics.cmtGapVMin)
                                     Text(item.2)
                                         .font(.system(size: lblSize))
-                                        .foregroundColor(tok.comment)
+                                        .foregroundColor(palette.commentColor)
+                                } else {
+                                    Spacer(minLength: metrics.cmtGapVMin)
                                 }
                             }
-                            .padding(.leading, den.pillPX + 4)
-                            .padding(.trailing, den.pillPX)
-                            .frame(height: fontSize + den.rowHAdd)
+                            .padding(.leading, metrics.pillPX + 4)
+                            .padding(.trailing, metrics.pillPX)
+                            .frame(height: fontSize + metrics.rowHExtra)
                             .background(
                                 ZStack(alignment: .leading) {
-                                    RoundedRectangle(cornerRadius: den.pillRadius, style: .continuous)
-                                        .fill(selected ? tok.vsel : Color.clear)
+                                    RoundedRectangle(cornerRadius: metrics.pillRadius, style: .continuous)
+                                        .fill(selected ? palette.vselColor : Color.clear)
                                     if selected {
-                                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                                            .fill(tok.accent)
-                                            .frame(width: den.accentBarW, height: (fontSize + den.rowHAdd) * den.vertBarRatio)
+                                        RoundedRectangle(cornerRadius: metrics.accentBarR, style: .continuous)
+                                            .fill(palette.accentColor)
+                                            .frame(
+                                                width: metrics.accentBarW,
+                                                height: (fontSize + metrics.rowHExtra) * metrics.vertBarRatio
+                                            )
                                             .padding(.leading, 3)
                                     }
                                 }
@@ -2134,49 +2353,50 @@ struct SettingsView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .frame(width: 248)
+                .frame(minWidth: fontSize * (showJp ? 11.5 : 8.5))
 
                 Rectangle()
-                    .fill(tok.divider)
+                    .fill(palette.dividerColor)
                     .frame(height: 1)
                     .padding(.top, 2)
 
                 HStack {
-                    Spacer()
+                    Spacer(minLength: 12)
                     Text("‹  1 / 3  ›")
                         .font(.system(size: lblSize).monospacedDigit())
-                        .foregroundColor(tok.muted)
+                        .foregroundColor(palette.mutedColor)
                 }
             } else {
-                HStack(spacing: den.pillGap) {
+                HStack(spacing: metrics.pillGap) {
                     ForEach(Array(items.enumerated()), id: \.offset) { idx, item in
                         let selected = idx == vm.previewSelectedIndex
                         Button {
                             vm.previewSelectedIndex = idx
                         } label: {
-                            HStack(spacing: den.lblTxtGapH) {
+                            HStack(spacing: 0) {
                                 Text(item.0)
                                     .font(.system(size: lblSize, weight: .semibold).monospacedDigit())
-                                    .foregroundColor(selected ? tok.hselMuted : tok.muted)
+                                    .foregroundColor(selected ? palette.hselMutedColor : palette.mutedColor)
+                                Spacer().frame(width: metrics.lblTxtGapH)
                                 Text(item.1)
                                     .font(.system(size: fontSize))
-                                    .foregroundColor(selected ? tok.hselFg : tok.text)
+                                    .foregroundColor(selected ? palette.hselFgColor : palette.textColor)
                                 if showJp {
+                                    Spacer().frame(width: metrics.cmtGapH)
                                     Text(item.2)
                                         .font(.system(size: lblSize))
-                                        .foregroundColor(selected ? tok.hselMuted : tok.comment)
-                                        .padding(.leading, max(0, den.cmtGapH - den.lblTxtGapH))
+                                        .foregroundColor(selected ? palette.hselMutedColor : palette.commentColor)
                                 }
                             }
-                            .padding(.horizontal, den.pillPX)
-                            .padding(.vertical, den.pillPY)
+                            .padding(.horizontal, metrics.pillPX)
+                            .padding(.vertical, metrics.pillPY)
                             .background(
                                 ZStack(alignment: .top) {
-                                    RoundedRectangle(cornerRadius: den.pillRadius, style: .continuous)
-                                        .fill(selected ? tok.accent : Color.clear)
+                                    RoundedRectangle(cornerRadius: metrics.pillRadius, style: .continuous)
+                                        .fill(selected ? palette.accentColor : Color.clear)
                                     if selected {
                                         Rectangle()
-                                            .fill(Color.white.opacity(tok.sheenAlpha))
+                                            .fill(palette.sheenColor)
                                             .frame(height: 1)
                                             .padding(.horizontal, 5)
                                             .padding(.top, 0.75)
@@ -2189,47 +2409,64 @@ struct SettingsView: View {
                     }
                     Text("‹ 1/3 ›")
                         .font(.system(size: lblSize).monospacedDigit())
-                        .foregroundColor(tok.muted)
+                        .foregroundColor(palette.mutedColor)
                         .padding(.leading, 4)
                 }
             }
         }
-        .padding(.horizontal, den.padX)
-        .padding(.vertical, den.padY)
+        .fixedSize(horizontal: true, vertical: true)
+        .padding(.horizontal, metrics.padX)
+        .padding(.vertical, metrics.padY)
         .background(
-            RoundedRectangle(cornerRadius: den.popupRadius, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [tok.bgTop.opacity(0.95), tok.bgBot.opacity(0.95)],
-                        startPoint: .top,
-                        endPoint: .bottom
+            ZStack {
+                RoundedRectangle(cornerRadius: popupRadius, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                if palette.glassTintAlpha > 0 {
+                    RoundedRectangle(cornerRadius: popupRadius, style: .continuous)
+                        .fill(palette.bgTopColor.opacity(palette.glassTintAlpha))
+                }
+                RoundedRectangle(cornerRadius: popupRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                palette.bgTopColor.opacity(palette.glassOverlayTopAlpha),
+                                palette.bgBotColor.opacity(palette.glassOverlayBotAlpha),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
                     )
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: den.popupRadius, style: .continuous)
-                        .stroke(tok.borderSolid, lineWidth: 1)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: max(1, den.popupRadius - 1), style: .continuous)
-                        .stroke(tok.rim, lineWidth: 0.9)
-                        .padding(1)
-                )
-                .shadow(color: Color.black.opacity(isDark ? 0.45 : 0.16), radius: 14, x: 0, y: 6)
+            }
+            .overlay(
+                RoundedRectangle(cornerRadius: popupRadius, style: .continuous)
+                    .stroke(palette.borderColor, lineWidth: 1)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: max(1, popupRadius - 1), style: .continuous)
+                    .stroke(palette.rimColor, lineWidth: 0.9)
+                    .padding(1)
+            )
+            .shadow(color: Color.black.opacity(previewIsDark ? 0.45 : 0.16), radius: 14, x: 0, y: 6)
         )
+        .environment(\.colorScheme, previewIsDark ? .dark : .light)
     }
 
-    private func previewMicroChip(_ text: String, tok: PreviewThemeTokens, den: PreviewDensityMetrics) -> some View {
+    private func previewMicroChip(
+        _ text: String,
+        palette: JyutThemePalette,
+        metrics: JyutDensityMetrics
+    ) -> some View {
         Text(text)
             .font(.system(size: 10, weight: .bold))
-            .foregroundColor(tok.chipText)
-            .padding(.horizontal, den.chipPX)
-            .padding(.vertical, 1)
+            .foregroundColor(palette.chipTextColor)
+            .padding(.horizontal, metrics.chipPX)
+            .frame(height: metrics.chipH)
             .background(
                 RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                    .fill(tok.chipBg)
+                    .fill(palette.chipBgColor)
                     .overlay(
                         RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                            .stroke(tok.chipBorder, lineWidth: 0.8)
+                            .stroke(palette.chipBorderColor, lineWidth: 0.8)
                     )
             )
     }
@@ -2264,7 +2501,7 @@ struct SettingsView: View {
                     SettingRow(
                         symbol: "capslock",
                         title: "CapsLock 切換",
-                        description: "短按 CapsLock 切換中文／英文，不干擾鎖定大寫字母"
+                        description: "切換中文／英文（於支援的鍵盤上會重設大寫鎖定；若系統設定已啟用 CapsLock 切換 ABC，請先關閉以避免衝突）"
                     ) {
                         Toggle("", isOn: Binding(
                             get: { vm.config.caps_lock_switch },
@@ -2402,12 +2639,34 @@ struct SettingsView: View {
 
                 GroupSectionHeader(title: "即時打字測試沙盒")
                 VStack(alignment: .leading, spacing: 10) {
-                    TextField(
-                        "點擊此處切換 JyutIME 即可直接試打（例如 ngoseungheuisikfaan、=100+20）…",
-                        text: $vm.sandboxText
+                    ZStack(alignment: .topLeading) {
+                        TextEditor(text: $vm.sandboxText)
+                            .font(.system(size: 13.5))
+                            .scrollContentBackground(.hidden)
+                            .focused($sandboxFocused)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 6)
+                        if vm.sandboxText.isEmpty {
+                            Text("點擊此處切換 JyutIME 即可直接試打（支援 Shift+Enter 換行，例：ngoseungheuisikfaan、=100+20）…")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(.secondary.opacity(0.75))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 9)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(minHeight: 74, maxHeight: 112)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color(nsColor: .textBackgroundColor).opacity(0.85))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(
+                                        sandboxFocused ? Color.accentColor.opacity(0.8) : Color(nsColor: .separatorColor).opacity(0.7),
+                                        lineWidth: sandboxFocused ? 1.2 : 0.7
+                                    )
+                            )
                     )
-                    .textFieldStyle(.roundedBorder)
-                    .focused($sandboxFocused)
 
                     HStack(spacing: 6) {
                         Text("快速試打：")
@@ -2442,6 +2701,13 @@ struct SettingsView: View {
                             .help("\(item.1)（點擊複製並聚焦輸入框）")
                         }
                         Spacer(minLength: 0)
+                        if !vm.sandboxText.isEmpty {
+                            Button("清空") {
+                                vm.sandboxText = ""
+                            }
+                            .jyGlassSecondaryButton()
+                            .controlSize(.small)
+                        }
                     }
                 }
                 .padding(14)
@@ -2544,14 +2810,14 @@ struct SettingsView: View {
                                 .foregroundColor(.secondary)
                             TextField("Google OAuth Client ID", text: $vm.gdriveClientId)
                                 .textFieldStyle(.roundedBorder)
-                                .onSubmit { vm.save() }
+                                .onSubmit { vm.save(toastMessage: "已儲存 OAuth Client ID。") }
 
                             Text("Google OAuth Client Secret（選填）")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(.secondary)
                             SecureField("Google OAuth Client Secret（選填）", text: $vm.gdriveClientSecret)
                                 .textFieldStyle(.roundedBorder)
-                                .onSubmit { vm.save() }
+                                .onSubmit { vm.save(toastMessage: "已儲存 OAuth Client Secret。") }
                         }
                         .padding(.top, 6)
                     }
@@ -2582,7 +2848,7 @@ struct SettingsView: View {
                         description: "無鎖背景快照同步，不影響打字流暢度"
                     ) {
                         Picker("", selection: Binding(
-                            get: { vm.config.auto_sync_interval_secs },
+                            get: { JyutConfigNormalization.syncInterval(vm.config.auto_sync_interval_secs) },
                             set: { vm.config.auto_sync_interval_secs = $0; vm.save() }
                         )) {
                             Text("每 1 分鐘").tag(60)
@@ -2599,13 +2865,10 @@ struct SettingsView: View {
                         title: "裝置名稱 (device_id)",
                         description: "於多台裝置間區分同步來源"
                     ) {
-                        TextField("mac-main", text: Binding(
-                            get: { vm.config.device_id },
-                            set: { vm.config.device_id = $0 }
-                        ))
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 170)
-                        .onSubmit { vm.save() }
+                        TextField("mac-main", text: $vm.deviceIdDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 170)
+                            .onSubmit { vm.save(toastMessage: "已更新裝置名稱。") }
                     }
                 }
                 .padding(14)
@@ -2626,8 +2889,9 @@ struct SettingsView: View {
                             if vm.config.sync_dir != nil {
                                 Button("清除") {
                                     vm.config.sync_dir = nil
-                                    vm.save(toastMessage: "已清除備用同步資料夾。")
-                                    vm.statusMessage = "已清除備用同步資料夾。"
+                                    if vm.save(toastMessage: "已清除備用同步資料夾。") {
+                                        vm.statusMessage = "已清除備用同步資料夾。"
+                                    }
                                 }
                                 .jyGlassSecondaryButton()
                             }
@@ -2638,6 +2902,7 @@ struct SettingsView: View {
                             }
                             .buttonStyle(.borderless)
                             .help("開啟本機設定資料夾")
+                            .accessibilityLabel("開啟本機設定資料夾")
                         }
                     }
                 }
@@ -2657,7 +2922,7 @@ struct SettingsView: View {
     // MARK: - Tab 4: 自訂詞條
 
     private var customWordsTab: some View {
-        let items = vm.activeCustomWords()
+        let items = vm.cachedCustomWords
         return VStack(alignment: .leading, spacing: 12) {
             PageHeader(
                 title: "自訂詞條",
@@ -2668,7 +2933,7 @@ struct SettingsView: View {
                         vm.exportCustomWordsTSV()
                     }
                     .jyGlassSecondaryButton()
-                    Button("匯入 TSV") {
+                    Button("匯入 TSV / CSV") {
                         vm.importCustomWordsTSV()
                     }
                     .jyGlassSecondaryButton()
@@ -2683,8 +2948,16 @@ struct SettingsView: View {
                 TextField("編碼（如 wfh）", text: $vm.newWordCode)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 140)
+                    .onSubmit {
+                        if vm.newWordText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            wordTextFocused = true
+                        } else {
+                            vm.saveCustomWord()
+                        }
+                    }
                 TextField("詞語（如 在家工作）", text: $vm.newWordText)
                     .textFieldStyle(.roundedBorder)
+                    .focused($wordTextFocused)
                     .onSubmit {
                         vm.saveCustomWord()
                     }
@@ -2704,18 +2977,29 @@ struct SettingsView: View {
 
             HStack(spacing: 8) {
                 SearchFieldBar(placeholder: "搜尋編碼或詞語…", text: $vm.wordSearch)
-                StatusPill(text: "\(vm.totalCustomWordsCount()) 筆", tint: .secondary)
+                    .onChange(of: vm.wordSearch) { _ in
+                        vm.rebuildCustomWordsCache()
+                    }
+                StatusPill(text: "\(vm.cachedTotalCustomWordsCount) 筆", tint: .secondary)
             }
 
             ScrollView {
                 if items.isEmpty {
-                    VStack(spacing: 8) {
+                    VStack(spacing: 10) {
                         Image(systemName: "text.badge.plus")
                             .font(.system(size: 26))
                             .foregroundColor(.secondary)
                         Text("暫無符合的自訂詞條")
                             .font(.system(size: 13))
                             .foregroundColor(.secondary)
+                        if !vm.wordSearch.isEmpty {
+                            Button("清除搜尋") {
+                                vm.wordSearch = ""
+                                vm.rebuildCustomWordsCache()
+                            }
+                            .jyGlassSecondaryButton()
+                            .controlSize(.small)
+                        }
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 48)
@@ -2754,6 +3038,7 @@ struct SettingsView: View {
                                 }
                                 .buttonStyle(.borderless)
                                 .help("編輯此詞條")
+                                .accessibilityLabel("編輯詞條 \(item.text)")
                                 Button {
                                     vm.removeCustomWord(item)
                                 } label: {
@@ -2763,6 +3048,7 @@ struct SettingsView: View {
                                 }
                                 .buttonStyle(.borderless)
                                 .help("刪除此詞條")
+                                .accessibilityLabel("刪除詞條 \(item.text)")
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
@@ -2820,8 +3106,12 @@ struct SettingsView: View {
             HStack(spacing: 10) {
                 SearchFieldBar(placeholder: "搜尋編碼、前詞或文字…", text: $vm.userDbSearch)
                     .onChange(of: vm.userDbSearch) { _ in
-                        vm.refreshUserDbEntries()
+                        vm.refreshUserDbEntries(immediate: false)
                     }
+                if vm.isLoadingUserDb {
+                    ProgressView()
+                        .controlSize(.small)
+                }
                 Picker("", selection: $vm.userDbFilter) {
                     ForEach(UserDbFilter.allCases) { f in
                         Text(f.label).tag(f)
@@ -2831,20 +3121,28 @@ struct SettingsView: View {
                 .labelsHidden()
                 .frame(width: 244)
                 .onChange(of: vm.userDbFilter) { _ in
-                    vm.refreshUserDbEntries()
+                    vm.refreshUserDbEntries(immediate: true)
                 }
             }
 
             // Entry List
             ScrollView {
                 if vm.userDbEntries.isEmpty {
-                    VStack(spacing: 8) {
+                    VStack(spacing: 10) {
                         Image(systemName: "books.vertical")
                             .font(.system(size: 26))
                             .foregroundColor(.secondary)
-                        Text("暫無符合的學習紀錄")
+                        Text(vm.isLoadingUserDb ? "正在載入學習紀錄…" : "暫無符合的學習紀錄")
                             .font(.system(size: 13))
                             .foregroundColor(.secondary)
+                        if !vm.isLoadingUserDb && !vm.userDbSearch.isEmpty {
+                            Button("清除搜尋") {
+                                vm.userDbSearch = ""
+                                vm.refreshUserDbEntries(immediate: true)
+                            }
+                            .jyGlassSecondaryButton()
+                            .controlSize(.small)
+                        }
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 48)
@@ -2885,6 +3183,7 @@ struct SettingsView: View {
                                 }
                                 .buttonStyle(.borderless)
                                 .help("忘記並刪除（寫入墓碑防復活）")
+                                .accessibilityLabel("忘記詞條 \(row.text)")
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
@@ -2906,16 +3205,25 @@ struct SettingsView: View {
     // MARK: - Tab 6: 預設英文程式
 
     private var appsTab: some View {
-        let appIds = vm.filteredAppIds()
+        let appIds = vm.cachedFilteredAppIds
         return VStack(alignment: .leading, spacing: 12) {
             PageHeader(
                 title: "預設英文程式",
                 subtitle: "指定啟動時自動切換為英文模式的應用程式，進入後仍可按 Shift 切換。"
             ) {
                 Menu("加入執行中程式") {
-                    ForEach(vm.runningApps(), id: \.bundleId) { app in
-                        Button("\(app.name) (\(app.bundleId))") {
-                            vm.addApp(app.bundleId)
+                    ForEach(vm.cachedRunningApps, id: \.bundleId) { app in
+                        let isAdded = vm.config.app_options[app.bundleId] != nil
+                        Button {
+                            if !isAdded {
+                                vm.addApp(app.bundleId)
+                            }
+                        } label: {
+                            if isAdded {
+                                Label("\(app.name) (\(app.bundleId))", systemImage: "checkmark")
+                            } else {
+                                Text("\(app.name) (\(app.bundleId))")
+                            }
                         }
                     }
                 }
@@ -2951,16 +3259,27 @@ struct SettingsView: View {
             .jyGlassSurfaceCard(cornerRadius: 12)
 
             SearchFieldBar(placeholder: "搜尋程式名稱或識別碼…", text: $vm.appSearch)
+                .onChange(of: vm.appSearch) { _ in
+                    vm.rebuildFilteredAppsCache()
+                }
 
             ScrollView {
                 if appIds.isEmpty {
-                    VStack(spacing: 8) {
+                    VStack(spacing: 10) {
                         Image(systemName: "square.grid.2x2")
                             .font(.system(size: 26))
                             .foregroundColor(.secondary)
                         Text("暫無符合的應用程式")
                             .font(.system(size: 13))
                             .foregroundColor(.secondary)
+                        if !vm.appSearch.isEmpty {
+                            Button("清除搜尋") {
+                                vm.appSearch = ""
+                                vm.rebuildFilteredAppsCache()
+                            }
+                            .jyGlassSecondaryButton()
+                            .controlSize(.small)
+                        }
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 44)
@@ -3012,6 +3331,7 @@ struct SettingsView: View {
                                 }
                                 .buttonStyle(.borderless)
                                 .help("移除規則")
+                                .accessibilityLabel("移除程式規則 \(meta.displayName)")
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
@@ -3031,23 +3351,26 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     static let shared = SettingsWindowController()
 
     private var window: NSWindow?
-    private let viewModel = SettingsViewModel()
+    private var viewModel: SettingsViewModel?
 
     func show() {
-        viewModel.reloadFromDisk(showToast: false)
         if let win = window {
+            viewModel?.reloadFromDisk(showToast: false, notifyEngine: true)
             NSApp.activate(ignoringOtherApps: true)
             win.makeKeyAndOrderFront(nil)
             return
         }
 
-        let hosting = NSHostingController(rootView: SettingsView(vm: viewModel))
+        let vm = SettingsViewModel()
+        self.viewModel = vm
+        let hosting = NSHostingController(rootView: SettingsView(vm: vm))
         let win = NSWindow(contentViewController: hosting)
         win.title = "JyutIME 設定"
         win.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         win.titlebarAppearsTransparent = true
         win.titleVisibility = .hidden
-        win.isMovableByWindowBackground = true
+        win.isMovableByWindowBackground = false
+        // Keep false under ARC: AppKit would otherwise double-release when windowWillClose sets `window = nil`.
         win.isReleasedWhenClosed = false
         win.minSize = NSSize(width: 760, height: 540)
         win.setContentSize(NSSize(width: 892, height: 648))
@@ -3057,5 +3380,15 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
         NSApp.activate(ignoringOtherApps: true)
         win.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        viewModel?.commitPendingSyncDraftsIfDirty()
+        viewModel?.releaseCaches()
+        closing.delegate = nil
+        closing.contentViewController = nil
+        window = nil
+        viewModel = nil
     }
 }

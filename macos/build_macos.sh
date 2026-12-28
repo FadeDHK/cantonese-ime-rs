@@ -145,7 +145,12 @@ if let pdfImg = NSImage(contentsOf: outURL) {
 '
 
 # Generate macOS App Icon (`JyutIME.icns`) directly from `assets/icon.png` with crisp HIG squircle mask
-ICONSET="$(mktemp -d)/JyutIME.iconset"
+ICONSET_TMP="$(mktemp -d)"
+trap 'rm -rf "$ICONSET_TMP"' EXIT
+if [ -s "$RESOURCES/JyutIMEMenuTemplate.tiff" ]; then
+    rm -f "$RESOURCES/JyutIMETemplate.pdf"
+fi
+ICONSET="$ICONSET_TMP/JyutIME.iconset"
 mkdir -p "$ICONSET"
 swift -e '
 import AppKit
@@ -190,15 +195,16 @@ for (px, name) in sizes {
 }
 '
 iconutil -c icns "$ICONSET" -o "$RESOURCES/JyutIME.icns"
-rm -rf "$(dirname "$ICONSET")"
 
 echo "[3/4] Compiling Swift InputMethodKit host..."
 SDK="$(xcrun --show-sdk-path)"
 swiftc \
     -O \
+    -whole-module-optimization \
     -sdk "$SDK" \
     -target arm64-apple-macosx13.0 \
     -import-objc-header "$ROOT/crates/ime-ffi/include/jyutime.h" \
+    "$ROOT/macos/Sources/CandidateThemeTokens.swift" \
     "$ROOT/macos/Sources/RustBridge.swift" \
     "$ROOT/macos/Sources/CandidateWindow.swift" \
     "$ROOT/macos/Sources/SettingsWindow.swift" \
@@ -212,7 +218,8 @@ swiftc \
     -framework IOKit \
     -o "$MACOS/JyutIME"
 
-echo "[4/4] Ad-hoc code signing JyutIME.app..."
+echo "[4/4] Stripping symbols and ad-hoc code signing JyutIME.app..."
+strip -x "$MACOS/JyutIME"
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 echo "SUCCESS: Built $APP"

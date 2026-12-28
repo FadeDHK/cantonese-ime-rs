@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 pub struct JyutEngine {
     inner: Mutex<Engine>,
+    user_dir: Option<PathBuf>,
 }
 
 fn lock_guard(engine: &JyutEngine) -> MutexGuard<'_, Engine> {
@@ -62,11 +63,12 @@ pub extern "C" fn jyutime_create(
         (Config::default(), UserDb::in_memory())
     };
     let mut engine = Engine::new(Arc::new(bundle), config, userdb);
-    if let Some(dir) = ud {
-        engine = engine.with_user_dir(dir);
+    if let Some(ref dir) = ud {
+        engine = engine.with_user_dir(dir.clone());
     }
     Box::into_raw(Box::new(JyutEngine {
         inner: Mutex::new(engine),
+        user_dir: ud,
     }))
 }
 
@@ -240,7 +242,7 @@ pub extern "C" fn jyutime_sync_all(engine: *mut JyutEngine) -> *mut c_char {
         let mut guard = unsafe { lock_guard(&*engine) };
         guard.sync_snapshot()
     };
-    let res = ime_core::gdrive::sync_snapshot_io(ud.as_deref(), &cfg, &udb, &cw);
+    let res = ime_core::gdrive::sync_snapshot_io(ud.as_deref(), &cfg, udb, cw);
     let summary = match res {
         Ok(outcome) => {
             let mut guard = unsafe { lock_guard(&*engine) };
@@ -286,9 +288,9 @@ struct UserDbRowDto {
     is_bigram: bool,
 }
 
-const USERDB_LIST_LIMIT: usize = 500;
+const USERDB_LIST_LIMIT: usize = 200;
 
-/// List learned UserDB entries as a JSON array of `UserDbRow` (capped at 500).
+/// List learned UserDB entries as a JSON array of `UserDbRow` (capped at 200).
 /// `filter_bigram`: `-1` = all, `0` = phrases only, `1` = bigrams only.
 #[no_mangle]
 pub extern "C" fn jyutime_userdb_list(
@@ -309,9 +311,8 @@ pub extern "C" fn jyutime_userdb_list(
         let guard = unsafe { lock_guard(&*engine) };
         guard
             .userdb
-            .list_entries(q, filter)
+            .list_entries_limited(q, filter, USERDB_LIST_LIMIT)
             .into_iter()
-            .take(USERDB_LIST_LIMIT)
             .map(|r| UserDbRowDto {
                 raw_key: r.raw_key,
                 code: r.code,
@@ -446,15 +447,15 @@ pub extern "C" fn jyutime_clear_userdb(engine: *mut JyutEngine) -> *mut c_char {
     }))
 }
 
-/// Return current Google Drive connection status as JSON `{connected, email}`.
+/// Return current Google Drive connection status as JSON `{connected, email}` without locking `Engine`.
 #[no_mangle]
 pub extern "C" fn jyutime_gdrive_status(engine: *mut JyutEngine) -> *mut c_char {
     if engine.is_null() {
         return std::ptr::null_mut();
     }
-    let st = {
-        let guard = unsafe { lock_guard(&*engine) };
-        guard.gdrive_status()
+    let st = match unsafe { &(*engine).user_dir } {
+        Some(dir) => ime_core::gdrive::status(dir),
+        None => ime_core::GDriveStatus::default(),
     };
     json_to_cstr(&st)
 }

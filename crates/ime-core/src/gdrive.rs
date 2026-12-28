@@ -549,15 +549,16 @@ fn upload_app_file(
     Ok(())
 }
 
-/// Perform full sync I/O on cloned snapshots with NO `Engine` lock held.
+/// Perform full sync I/O on owned snapshots with NO `Engine` lock held.
 /// Reuses one `ureq::Agent` (TLS keep-alive), lists `appDataFolder` in a single request,
-/// retries once after force-refreshing the token on HTTP 401,
+/// retries once after force-refreshing the token on HTTP 401 (reusing the same owned
+/// snapshots with zero extra clones because CRDT `merge_from` is idempotent),
 /// and skips redundant uploads when serialized JSON matches remote contents.
 pub fn sync_snapshot_io(
     user_dir: Option<&Path>,
     config: &Config,
-    userdb: &UserDb,
-    custom_words: &CustomWords,
+    mut userdb: UserDb,
+    mut custom_words: CustomWords,
 ) -> Result<SyncIoOutcome, String> {
     // 1. Prefer Google Drive `appDataFolder` when connected
     if let Some(dir) = user_dir {
@@ -565,32 +566,38 @@ pub fn sync_snapshot_io(
             if let Some(cid) = effective_client_id(config.gdrive_client_id.as_deref()) {
                 let csec = effective_client_secret(config.gdrive_client_secret.as_deref());
                 let tok = ensure_valid_token(dir, &cid, csec.as_deref(), false)?;
-                return match sync_via_gdrive_snapshot(
+                let (summary, synced_prefs) = match sync_via_gdrive_in_place(
                     &tok.access_token,
                     config,
-                    userdb.clone(),
-                    custom_words.clone(),
+                    &mut userdb,
+                    &mut custom_words,
                 ) {
-                    Ok(outcome) => Ok(outcome),
+                    Ok(res) => res,
                     Err(DriveErr::Unauthorized(_)) => {
                         let refreshed = ensure_valid_token(dir, &cid, csec.as_deref(), true)?;
-                        sync_via_gdrive_snapshot(
+                        sync_via_gdrive_in_place(
                             &refreshed.access_token,
                             config,
-                            userdb.clone(),
-                            custom_words.clone(),
+                            &mut userdb,
+                            &mut custom_words,
                         )
-                        .map_err(|e| e.into_message())
+                        .map_err(|e| e.into_message())?
                     }
-                    Err(e) => Err(e.into_message()),
+                    Err(e) => return Err(e.into_message()),
                 };
+                return Ok(SyncIoOutcome {
+                    summary,
+                    merged_userdb: userdb,
+                    merged_custom_words: custom_words,
+                    synced_prefs,
+                });
             }
         }
     }
 
     // 2. Fallback: local sync folder (`sync_dir`, e.g. Google Drive Desktop / iCloud / OneDrive)
     if let Some(sync_dir) = config.sync_dir.clone() {
-        return sync_via_folder_snapshot(&sync_dir, config, userdb.clone(), custom_words.clone());
+        return sync_via_folder_snapshot(&sync_dir, config, userdb, custom_words);
     }
 
     Err("尚未登入 Google Drive，亦未設定本機同步資料夾。".to_string())
@@ -604,7 +611,7 @@ pub fn sync_all(
     userdb: &mut UserDb,
     custom_words: &mut CustomWords,
 ) -> Result<SyncSummary, String> {
-    let outcome = sync_snapshot_io(user_dir, config, userdb, custom_words)?;
+    let outcome = sync_snapshot_io(user_dir, config, userdb.clone(), custom_words.clone())?;
     userdb.merge_from(&outcome.merged_userdb);
     let _ = userdb.save_if_dirty();
     custom_words.merge_from(&outcome.merged_custom_words);
@@ -619,12 +626,12 @@ pub fn sync_all(
     Ok(outcome.summary)
 }
 
-fn sync_via_gdrive_snapshot(
+fn sync_via_gdrive_in_place(
     access_token: &str,
     config: &Config,
-    mut userdb: UserDb,
-    mut custom_words: CustomWords,
-) -> Result<SyncIoOutcome, DriveErr> {
+    userdb: &mut UserDb,
+    custom_words: &mut CustomWords,
+) -> Result<(SyncSummary, Option<SyncedPrefs>), DriveErr> {
     let agent = http_agent();
     let files = list_app_files(agent, access_token)?;
 
@@ -647,7 +654,7 @@ fn sync_via_gdrive_snapshot(
             Err(e) => return Err(e),
         }
     }
-    let udb_json = serde_json::to_string(&userdb)
+    let udb_json = serde_json::to_string(&*userdb)
         .map_err(|e| DriveErr::Other(format!("序列化詞頻失敗：{e}")))?;
     let mut uploaded = 0usize;
     if remote_udb_raw.as_deref() != Some(udb_json.as_str()) {
@@ -672,7 +679,7 @@ fn sync_via_gdrive_snapshot(
             Err(e) => return Err(e),
         }
     }
-    let cw_json = serde_json::to_string_pretty(&custom_words)
+    let cw_json = serde_json::to_string_pretty(&*custom_words)
         .map_err(|e| DriveErr::Other(format!("序列化自訂詞條失敗：{e}")))?;
     if remote_cw_raw.as_deref() != Some(cw_json.as_str()) {
         upload_app_file(agent, access_token, REMOTE_CUSTOM, &cw_json, cw_id)?;
@@ -715,8 +722,8 @@ fn sync_via_gdrive_snapshot(
         _ => "",
     };
 
-    Ok(SyncIoOutcome {
-        summary: SyncSummary {
+    Ok((
+        SyncSummary {
             ok: true,
             backend: "google_drive".to_string(),
             message: format!(
@@ -727,10 +734,8 @@ fn sync_via_gdrive_snapshot(
             custom_words_count: custom_words.active_count(),
             prefs_updated,
         },
-        merged_userdb: userdb,
-        merged_custom_words: custom_words,
         synced_prefs,
-    })
+    ))
 }
 
 fn sync_via_folder_snapshot(
@@ -799,7 +804,7 @@ pub fn sync_user_dir_snapshot(user_dir: &Path) -> Result<SyncIoOutcome, String> 
     let udb = UserDb::load_or_create(user_dir.join("userdb.json"));
     let cw = CustomWords::load_or_create(user_dir.join("custom_words.json"));
 
-    let outcome = sync_snapshot_io(Some(user_dir), &cfg, &udb, &cw)?;
+    let outcome = sync_snapshot_io(Some(user_dir), &cfg, udb, cw)?;
 
     let mut latest_udb = UserDb::load_or_create(user_dir.join("userdb.json"));
     latest_udb.merge_from(&outcome.merged_userdb);

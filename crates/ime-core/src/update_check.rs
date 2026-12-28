@@ -32,6 +32,40 @@ fn safe_release_url(candidate: Option<&str>) -> String {
     }
 }
 
+fn format_update_error(err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(403, _) => {
+            "GitHub API 請求次數已達上限，請稍後再試。".to_string()
+        }
+        ureq::Error::Status(404, _) => {
+            "找不到最新版本資訊，請稍後再試。".to_string()
+        }
+        ureq::Error::Status(429, _) => {
+            "請求過於頻繁，請稍後再試。".to_string()
+        }
+        ureq::Error::Status(code, _) => {
+            format!("無法連線至更新伺服器（HTTP {code}），請稍後再試。")
+        }
+        ureq::Error::Transport(t) => match t.kind() {
+            ureq::ErrorKind::Dns => {
+                "無法解析更新伺服器位址，請檢查網路連線。".to_string()
+            }
+            ureq::ErrorKind::ConnectionFailed => {
+                "無法連線至 GitHub 更新伺服器，請確認網路連線或代理設定。".to_string()
+            }
+            ureq::ErrorKind::Io => {
+                let msg = t.to_string().to_lowercase();
+                if msg.contains("timed out") || msg.contains("timeout") {
+                    "連線逾時，請檢查網路狀態後再試。".to_string()
+                } else {
+                    "網路連線異常，請稍後再試。".to_string()
+                }
+            }
+            _ => "網路連線失敗，請稍後再試。".to_string(),
+        },
+    }
+}
+
 pub fn check_latest_release(current_version: &str) -> Result<UpdateInfo, String> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(8))
@@ -42,9 +76,9 @@ pub fn check_latest_release(current_version: &str) -> Result<UpdateInfo, String>
         .set("User-Agent", "JyutIME-UpdateChecker")
         .set("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| format!("檢查更新失敗：{e}"))?
+        .map_err(format_update_error)?
         .into_json()
-        .map_err(|e| format!("解析更新資訊失敗：{e}"))?;
+        .map_err(|_| "解析更新資訊失敗，請稍後再試。".to_string())?;
 
     let raw_tag = val["tag_name"]
         .as_str()
@@ -87,5 +121,24 @@ mod tests {
         );
         assert_eq!(safe_release_url(Some("javascript:alert(1)")), RELEASES_PAGE_URL);
         assert_eq!(safe_release_url(Some("http://evil.example/x")), RELEASES_PAGE_URL);
+    }
+
+    #[test]
+    fn format_update_error_maps_http_statuses() {
+        let resp_403 = ureq::Response::new(403, "Forbidden", "").unwrap();
+        assert_eq!(
+            format_update_error(ureq::Error::Status(403, resp_403)),
+            "GitHub API 請求次數已達上限，請稍後再試。"
+        );
+        let resp_404 = ureq::Response::new(404, "Not Found", "").unwrap();
+        assert_eq!(
+            format_update_error(ureq::Error::Status(404, resp_404)),
+            "找不到最新版本資訊，請稍後再試。"
+        );
+        let resp_502 = ureq::Response::new(502, "Bad Gateway", "").unwrap();
+        assert_eq!(
+            format_update_error(ureq::Error::Status(502, resp_502)),
+            "無法連線至更新伺服器（HTTP 502），請稍後再試。"
+        );
     }
 }

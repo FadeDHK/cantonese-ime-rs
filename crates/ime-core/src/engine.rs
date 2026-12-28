@@ -535,7 +535,7 @@ impl Engine {
     /// Full sync (userdb + custom words + synced prefs) via Google Drive `appDataFolder` or `sync_dir`.
     pub fn sync_all(&mut self) -> Result<SyncSummary, String> {
         let (ud, cfg, udb, cw) = self.sync_snapshot();
-        let outcome = gdrive::sync_snapshot_io(ud.as_deref(), &cfg, &udb, &cw)?;
+        let outcome = gdrive::sync_snapshot_io(ud.as_deref(), &cfg, udb, cw)?;
         self.apply_sync_outcome(&outcome);
         Ok(outcome.summary)
     }
@@ -2336,14 +2336,18 @@ impl Drop for Engine {
 
 /// Map a byte cursor position in `raw` (e.g. `"mgoi"`, cursor 2) to its UTF-16 offset
 /// inside the segmented `preedit` string (e.g. `"m goi"`, cursor 3).
+/// Always returns UTF-16 code units across all branches.
 fn map_raw_cursor_to_preedit(raw: &str, raw_cursor: usize, preedit: &str) -> usize {
     if raw_cursor == 0 {
         return 0;
     }
-    if preedit == raw {
-        return raw_cursor.min(preedit.len());
+    let mut clamped = raw_cursor.min(raw.len());
+    while clamped > 0 && !raw.is_char_boundary(clamped) {
+        clamped -= 1;
     }
-    let clamped = raw_cursor.min(raw.len());
+    if preedit == raw {
+        return raw[..clamped].encode_utf16().count();
+    }
     let target_non_sep = raw[..clamped]
         .chars()
         .filter(|&c| c != '\'' && c != ' ')
@@ -2549,5 +2553,23 @@ mod tests {
             eng.userdb.boost(&combined_code, &combined_text, 3000) > 0,
             "expected auto-discovered phrase ({combined_code:?} -> {combined_text:?}) in userdb"
         );
+    }
+
+    #[test]
+    fn map_raw_cursor_to_preedit_returns_utf16_in_all_branches() {
+        assert_eq!(map_raw_cursor_to_preedit("mgoi", 0, "m goi"), 0);
+        assert_eq!(map_raw_cursor_to_preedit("mgoi", 2, "m goi"), 3);
+        assert_eq!(map_raw_cursor_to_preedit("mgoi", 2, "mgoi"), 2);
+        // Non-BMP emoji: 4 UTF-8 bytes, 2 UTF-16 code units
+        let emoji_raw = "a😀b";
+        assert_eq!(map_raw_cursor_to_preedit(emoji_raw, 5, emoji_raw), 3);
+        assert_eq!(map_raw_cursor_to_preedit(emoji_raw, 6, emoji_raw), 4);
+        assert_eq!(map_raw_cursor_to_preedit("a😀b", 5, "a 😀 b"), 4);
+        // CJK char: 3 UTF-8 bytes, 1 UTF-16 code unit
+        let cjk_raw = "你好";
+        assert_eq!(map_raw_cursor_to_preedit(cjk_raw, 3, cjk_raw), 1);
+        assert_eq!(map_raw_cursor_to_preedit(cjk_raw, 6, cjk_raw), 2);
+        // Mid-char byte offset clamps safely to previous boundary
+        assert_eq!(map_raw_cursor_to_preedit(emoji_raw, 3, emoji_raw), 1);
     }
 }

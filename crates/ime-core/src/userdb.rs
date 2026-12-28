@@ -296,6 +296,19 @@ impl UserDb {
 
     /// List learned phrases and/or personal bigrams for Settings management UI.
     pub fn list_entries(&self, query: &str, filter_bigram: Option<bool>) -> Vec<UserDbRow> {
+        self.list_entries_limited(query, filter_bigram, usize::MAX)
+    }
+
+    /// List up to `limit` top-ranked learned entries without sorting the entire database.
+    pub fn list_entries_limited(
+        &self,
+        query: &str,
+        filter_bigram: Option<bool>,
+        limit: usize,
+    ) -> Vec<UserDbRow> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let q = query.trim().to_lowercase();
         let mut rows = Vec::new();
         for (raw_key, entry) in &self.entries {
@@ -330,12 +343,17 @@ impl UserDb {
                 is_bigram,
             });
         }
-        rows.sort_by(|a, b| {
+        let cmp = |a: &UserDbRow, b: &UserDbRow| {
             b.count
                 .cmp(&a.count)
                 .then_with(|| b.last_used.cmp(&a.last_used))
                 .then_with(|| a.code.cmp(&b.code))
-        });
+        };
+        if rows.len() > limit {
+            rows.select_nth_unstable_by(limit, cmp);
+            rows.truncate(limit);
+        }
+        rows.sort_by(cmp);
         rows
     }
 
@@ -870,5 +888,25 @@ mod tests {
         db.record("m goi", "唔該", 1002);
         assert!(db.demote_soft("m goi", "唔該", 1005));
         assert_eq!(db.entries["m goi\t唔該"].count, 2);
+    }
+
+    #[test]
+    fn list_entries_limited_caps_and_orders_top_rows() {
+        let mut db = UserDb::in_memory();
+        for i in 0..10u32 {
+            let code = format!("c{i}");
+            let text = format!("詞{i}");
+            for k in 0..=i {
+                db.record(&code, &text, 1000 + k as i64);
+            }
+        }
+        assert!(db.list_entries_limited("", None, 0).is_empty());
+        let top3 = db.list_entries_limited("", None, 3);
+        assert_eq!(top3.len(), 3);
+        assert_eq!(top3[0].code, "c9");
+        assert_eq!(top3[1].code, "c8");
+        assert_eq!(top3[2].code, "c7");
+        assert_eq!(db.list_entries_limited("", None, 50).len(), 10);
+        assert_eq!(db.list_entries("", None).len(), 10);
     }
 }

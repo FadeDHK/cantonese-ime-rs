@@ -30,16 +30,21 @@ private enum CapsLockHelper {
 
 @objc(JyutIMKController)
 final class JyutIMKController: IMKInputController {
+    private static weak var currentActiveController: JyutIMKController?
+
     private var shiftDownOnly = false
     private var shiftDownAt: TimeInterval = 0
     private var hasMarkedText = false
+    private var lastMarkedPreedit: String = ""
+    private var lastMarkedCursorPos: Int = -1
     private var isPredictionVisible = false
+    private var eatNextReturnKeyUp = false
+    private var lastKnownAsciiMode = false
+    private var lastKnownFullWidthPunct = true
+    private var lastKnownSimplifiedChinese = false
     private var lastBundleId: String = ""
     private var lastValidAnchorRect: NSRect?
     private weak var activeClient: (any IMKTextInput)?
-
-    private static let configDidChangeNotification = Notification.Name("JyutIMEConfigDidChange")
-    private static let didSyncNotification = Notification.Name("JyutIMEDidSync")
 
     private func syncClientApp(_ client: any IMKTextInput) {
         if let bid = client.bundleIdentifier(), bid != lastBundleId {
@@ -48,77 +53,149 @@ final class JyutIMKController: IMKInputController {
         }
     }
 
-    // InputMethodKit defaults to `.keyDown` only; opt into `.flagsChanged` so Shift tap works!
+    private func updateCachedState(_ st: CompositionState) {
+        lastKnownAsciiMode = st.ascii_mode
+        lastKnownFullWidthPunct = st.full_width_punct
+        lastKnownSimplifiedChinese = st.simplified_chinese
+    }
+
+    private func toastAnchorRect() -> NSRect {
+        if let client = activeClient {
+            return caretRect(for: client)
+        }
+        if let last = lastValidAnchorRect {
+            return last
+        }
+        let mouse = NSEvent.mouseLocation
+        return NSRect(x: mouse.x, y: mouse.y, width: 1, height: 18)
+    }
+
+    // Opt into `.flagsChanged` (Shift/CapsLock tap) and `.keyUp` (Double-Enter web/Electron guard).
     override func recognizedEvents(_ sender: Any!) -> Int {
-        return Int(NSEvent.EventTypeMask([.keyDown, .flagsChanged]).rawValue)
+        return Int(NSEvent.EventTypeMask([.keyDown, .keyUp, .flagsChanged]).rawValue)
     }
 
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
+        Self.currentActiveController = self
+        lastMarkedPreedit = ""
+        lastMarkedCursorPos = -1
+        eatNextReturnKeyUp = false
         if let client = sender as? (any IMKTextInput) {
             activeClient = client
             lastBundleId = ""
             syncClientApp(client)
         }
         if let st = RustEngine.shared.getState()?.state {
-            isPredictionVisible = st.is_prediction && !st.page_candidates.isEmpty
+            // Do not leak prediction menu state across apps (avoids silently eating first Enter)
+            if st.is_prediction {
+                if let resetResp = RustEngine.shared.reset() {
+                    updateCachedState(resetResp.state)
+                } else {
+                    updateCachedState(st)
+                }
+            } else {
+                updateCachedState(st)
+            }
             ModeToastController.shared.applyTheme(st.candidate_theme)
-        } else {
-            isPredictionVisible = false
         }
+        isPredictionVisible = false
         CandidateWindowController.shared.onSelectCandidate = { [weak self] index in
-            guard let self = self, let client = self.activeClient else { return }
+            guard let self = self, Self.currentActiveController === self, let client = self.activeClient else { return }
             if let resp = RustEngine.shared.selectCandidate(index: index) {
                 self.applyResponse(resp, client: client)
             }
         }
         CandidateWindowController.shared.onPageChange = { [weak self] next in
-            guard let self = self, let client = self.activeClient else { return }
+            guard let self = self, Self.currentActiveController === self, let client = self.activeClient else { return }
             if let resp = RustEngine.shared.pageCandidates(next: next) {
                 self.applyResponse(resp, client: client)
+            }
+        }
+        CandidateWindowController.shared.onClickOutside = { [weak self] in
+            guard let self = self, Self.currentActiveController === self else { return }
+            if self.hasMarkedText {
+                if let resp = RustEngine.shared.commitRaw(), let client = self.activeClient {
+                    self.applyResponse(resp, client: client)
+                } else {
+                    self.hasMarkedText = false
+                    self.lastMarkedPreedit = ""
+                    self.lastMarkedCursorPos = -1
+                    self.isPredictionVisible = false
+                    CandidateWindowController.shared.hide()
+                }
+            } else if self.isPredictionVisible {
+                _ = RustEngine.shared.reset()
+                self.isPredictionVisible = false
+                CandidateWindowController.shared.hide()
+            } else {
+                CandidateWindowController.shared.hide()
             }
         }
     }
 
     override func deactivateServer(_ sender: Any!) {
         RustEngine.shared.flush()
-        if let client = sender as? (any IMKTextInput) {
-            if let resp = RustEngine.shared.reset() {
+        let notFound = NSRange(location: NSNotFound, length: NSNotFound)
+        if let client = (sender as? (any IMKTextInput)) ?? activeClient {
+            if let resp = RustEngine.shared.commitRaw() {
+                updateCachedState(resp.state)
                 if hasMarkedText {
                     client.setMarkedText(
                         NSAttributedString(string: ""),
                         selectionRange: NSRange(location: 0, length: 0),
-                        replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+                        replacementRange: notFound
                     )
-                    hasMarkedText = false
                 }
-                if let c = resp.commit_text {
-                    client.insertText(c, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+                if let c = resp.commit_text, !c.isEmpty {
+                    client.insertText(c, replacementRange: notFound)
                 }
+            } else if hasMarkedText {
+                client.setMarkedText(
+                    NSAttributedString(string: ""),
+                    selectionRange: NSRange(location: 0, length: 0),
+                    replacementRange: notFound
+                )
             }
         }
+        hasMarkedText = false
+        lastMarkedPreedit = ""
+        lastMarkedCursorPos = -1
         isPredictionVisible = false
-        CandidateWindowController.shared.hide()
+        eatNextReturnKeyUp = false
+        activeClient = nil
+        if Self.currentActiveController === self {
+            CandidateWindowController.shared.onSelectCandidate = nil
+            CandidateWindowController.shared.onPageChange = nil
+            CandidateWindowController.shared.onClickOutside = nil
+            CandidateWindowController.shared.hide()
+            Self.currentActiveController = nil
+        }
         super.deactivateServer(sender)
     }
 
     override func commitComposition(_ sender: Any!) {
         if let client = sender as? (any IMKTextInput) {
+            let notFound = NSRange(location: NSNotFound, length: NSNotFound)
             if let resp = RustEngine.shared.commitRaw() {
+                updateCachedState(resp.state)
                 if let pre = resp.commit_text, !pre.isEmpty {
-                    client.insertText(pre, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))
+                    client.insertText(pre, replacementRange: notFound)
                 }
                 if hasMarkedText {
                     client.setMarkedText(
                         NSAttributedString(string: ""),
                         selectionRange: NSRange(location: 0, length: 0),
-                        replacementRange: NSRange(location: NSNotFound, length: NSNotFound)
+                        replacementRange: notFound
                     )
-                    hasMarkedText = false
                 }
             }
         }
+        hasMarkedText = false
+        lastMarkedPreedit = ""
+        lastMarkedCursorPos = -1
         isPredictionVisible = false
+        eatNextReturnKeyUp = false
         CandidateWindowController.shared.hide()
     }
 
@@ -126,10 +203,22 @@ final class JyutIMKController: IMKInputController {
         guard let event = event, let client = sender as? (any IMKTextInput) else {
             return false
         }
-        activeClient = client
-        syncClientApp(client)
+        if activeClient !== client {
+            activeClient = client
+            syncClientApp(client)
+        }
 
         let mods = event.modifierFlags.intersection([.shift, .control, .option, .command])
+
+        // Swallow matching Return keyUp after Double-Enter dismissed a prediction menu (web/Electron)
+        if event.type == .keyUp {
+            let isReturnKey = (event.keyCode == 36 || event.keyCode == 76)
+            if isReturnKey && eatNextReturnKeyUp {
+                eatNextReturnKeyUp = false
+                return true
+            }
+            return false
+        }
 
         // Modifier-only events: pure Left/Right Shift tap (< 350ms) and CapsLock tap (when enabled)
         if event.type == .flagsChanged {
@@ -137,15 +226,15 @@ final class JyutIMKController: IMKInputController {
             if isShiftKey {
                 if mods == [.shift] {
                     shiftDownOnly = true
-                    shiftDownAt = Date().timeIntervalSinceReferenceDate
+                    shiftDownAt = CACurrentMediaTime()
                 } else if mods.isEmpty && shiftDownOnly {
-                    let held = Date().timeIntervalSinceReferenceDate - shiftDownAt
+                    let held = CACurrentMediaTime() - shiftDownAt
                     shiftDownOnly = false
                     if held < 0.35 {
-                        let prevAscii = RustEngine.shared.getState()?.state.ascii_mode
+                        let prevAscii = lastKnownAsciiMode
                         if let resp = RustEngine.shared.shiftTap() {
                             applyResponse(resp, client: client)
-                            if let prev = prevAscii, prev != resp.state.ascii_mode {
+                            if prevAscii != resp.state.ascii_mode {
                                 ModeToastController.shared.applyTheme(resp.state.candidate_theme)
                                 ModeToastController.shared.showModeToast(
                                     ascii: resp.state.ascii_mode,
@@ -162,19 +251,31 @@ final class JyutIMKController: IMKInputController {
                 // Only toggle on CapsLock OFF -> ON transitions so turning an existing
                 // CapsLock off never triggers a spurious mode switch.
                 if mods.isEmpty,
-                   event.modifierFlags.contains(.capsLock),
-                   let resp = RustEngine.shared.capsTap(),
-                   resp.handled {
-                    if CapsLockHelper.clearCapsLockState() {
-                        applyResponse(resp, client: client)
-                        ModeToastController.shared.applyTheme(resp.state.candidate_theme)
-                        ModeToastController.shared.showModeToast(
-                            ascii: resp.state.ascii_mode,
-                            at: caretRect(for: client)
-                        )
-                    } else {
-                        // Avoid leaving ascii_mode flipped while hardware CapsLock remains ON.
-                        _ = RustEngine.shared.capsTap()
+                   event.modifierFlags.contains(.capsLock) {
+                    let prevAscii = lastKnownAsciiMode
+                    if let resp = RustEngine.shared.capsTap(), resp.handled {
+                        if CapsLockHelper.clearCapsLockState() {
+                            applyResponse(resp, client: client)
+                            if prevAscii != resp.state.ascii_mode {
+                                ModeToastController.shared.applyTheme(resp.state.candidate_theme)
+                                ModeToastController.shared.showModeToast(
+                                    ascii: resp.state.ascii_mode,
+                                    at: caretRect(for: client)
+                                )
+                            }
+                        } else {
+                            // Commit any preedit / clear marked text safely without dropping resp.commit_text.
+                            applyResponse(resp, client: client)
+                            if resp.state.ascii_mode != prevAscii,
+                               let revertResp = RustEngine.shared.toggleOption("ascii_mode") {
+                                updateCachedState(revertResp.state)
+                            }
+                            ModeToastController.shared.applyTheme(resp.state.candidate_theme)
+                            ModeToastController.shared.showNotice(
+                                "無法重設大寫鎖定",
+                                anchorRect: caretRect(for: client)
+                            )
+                        }
                     }
                 }
             } else {
@@ -191,14 +292,27 @@ final class JyutIMKController: IMKInputController {
         let isReturnKey = (event.keyCode == 36 || event.keyCode == 76)
         let hasShortcutMod = mods.contains(.control) || mods.contains(.option) || mods.contains(.command)
 
+        // Dismiss prediction menu cleanly on Cmd or Option shortcuts without stealing them.
+        if (mods.contains(.command) || (mods.contains(.option) && !mods.contains(.control)))
+            && isPredictionVisible && !hasMarkedText {
+            _ = RustEngine.shared.reset()
+            isPredictionVisible = false
+            CandidateWindowController.shared.hide()
+            return false
+        }
+
         // Double-Enter protection when prediction bar is visible:
-        // - Plain Enter/Return dismisses prediction UI and consumes the key (second press sends).
+        // - Plain Enter/Return dismisses prediction UI and consumes the key (and its matching keyUp).
         // - Shift+Enter dismisses prediction UI and passes through directly to insert newline.
         if isReturnKey && !hasMarkedText && isPredictionVisible && !hasShortcutMod {
             _ = RustEngine.shared.reset()
             isPredictionVisible = false
             CandidateWindowController.shared.hide()
-            return !mods.contains(.shift)
+            if !mods.contains(.shift) {
+                eatNextReturnKeyUp = true
+                return true
+            }
+            return false
         }
 
         let isModeToggleShortcut = isPunctOrScriptShortcut(event, mods: mods)
@@ -208,7 +322,15 @@ final class JyutIMKController: IMKInputController {
             return false
         }
 
-        let prevState = isModeToggleShortcut ? RustEngine.shared.getState()?.state : nil
+        let prevFullWidthPunct = lastKnownFullWidthPunct
+        let prevSimplified = lastKnownSimplifiedChinese
+
+        let isForgetShortcut = hasMarkedText
+            && mods.contains(.control)
+            && !mods.contains(.option)
+            && !mods.contains(.command)
+            && (event.keyCode == 51 || event.keyCode == 117)
+        let beforePhrases = isForgetShortcut ? RustEngine.shared.userdbStats().phrases : nil
 
         var modMask: Int32 = 0
         if mods.contains(.shift) { modMask |= 1 }
@@ -221,28 +343,34 @@ final class JyutIMKController: IMKInputController {
             return false
         }
 
-        if let prev = prevState {
+        if isModeToggleShortcut {
             let st = resp.state
-            if st.full_width_punct != prev.full_width_punct {
+            if st.full_width_punct != prevFullWidthPunct {
                 ModeToastController.shared.applyTheme(st.candidate_theme)
                 ModeToastController.shared.showBadgeToast(
                     label: st.full_width_punct ? "全" : "半",
                     useAccent: st.full_width_punct,
                     at: caretRect(for: client)
                 )
-                NotificationCenter.default.post(name: Self.configDidChangeNotification, object: nil)
-            } else if st.simplified_chinese != prev.simplified_chinese {
+                NotificationCenter.default.post(name: JyutConstants.configDidChangeNotification, object: nil)
+            } else if st.simplified_chinese != prevSimplified {
                 ModeToastController.shared.applyTheme(st.candidate_theme)
                 ModeToastController.shared.showBadgeToast(
                     label: st.simplified_chinese ? "簡" : "繁",
                     useAccent: st.simplified_chinese,
                     at: caretRect(for: client)
                 )
-                NotificationCenter.default.post(name: Self.configDidChangeNotification, object: nil)
+                NotificationCenter.default.post(name: JyutConstants.configDidChangeNotification, object: nil)
             }
         }
 
         applyResponse(resp, client: client)
+
+        if let before = beforePhrases, RustEngine.shared.userdbStats().phrases < before {
+            ModeToastController.shared.applyTheme(resp.state.candidate_theme)
+            ModeToastController.shared.showNotice("已清除記憶", anchorRect: caretRect(for: client))
+        }
+
         return resp.handled
     }
 
@@ -251,20 +379,18 @@ final class JyutIMKController: IMKInputController {
             return false
         }
         let ign = event.charactersIgnoringModifiers?.lowercased()
-        let isPunct = !mods.contains(.shift) && (ign == "." || event.keyCode == 47)
-        let isScript = mods.contains(.shift) && (ign == "f" || event.keyCode == 3)
+        let isPunct = !mods.contains(.shift) && (ign == ".")
+        let isScript = mods.contains(.shift) && (ign == "f")
         return isPunct || isScript
     }
 
     private func mapKeyEvent(_ event: NSEvent, mods: NSEvent.ModifierFlags) -> (Int32, String?) {
         // Under Control on macOS, `event.characters` contains ASCII control codes (e.g. \u{06} for ^F).
-        // Use `charactersIgnoringModifiers` / virtual keyCode so `ime-core` receives `.` and `f`.
+        // Use `charactersIgnoringModifiers` so `ime-core` receives `.` and `f` regardless of keyboard layout.
         if mods.contains(.control) && !mods.contains(.option) && !mods.contains(.command) {
             if let ign = event.charactersIgnoringModifiers?.lowercased(), ign == "." || ign == "f" {
                 return (0, ign)
             }
-            if event.keyCode == 47 { return (0, ".") }
-            if event.keyCode == 3 { return (0, "f") }
         }
         switch event.keyCode {
         case 49: return (1, nil)  // Space
@@ -293,7 +419,11 @@ final class JyutIMKController: IMKInputController {
     }
 
     private func isValidCaretRect(_ r: NSRect) -> Bool {
-        return r.height > 0 && r.height < 200 && r.origin.x > 1 && r.origin.y > 1
+        return r.height > 0
+            && r.height < 200
+            && !(r.origin.x == 0 && r.origin.y == 0)
+            && r.origin.x > -10000
+            && r.origin.y > -10000
     }
 
     private func caretRect(for client: any IMKTextInput) -> NSRect {
@@ -328,6 +458,7 @@ final class JyutIMKController: IMKInputController {
         }
 
         let st = resp.state
+        updateCachedState(st)
         let showPreedit = !st.preedit.isEmpty && !st.is_prediction
         if !showPreedit {
             if hasMarkedText {
@@ -337,8 +468,10 @@ final class JyutIMKController: IMKInputController {
                     replacementRange: notFound
                 )
                 hasMarkedText = false
+                lastMarkedPreedit = ""
+                lastMarkedCursorPos = -1
             }
-        } else {
+        } else if !hasMarkedText || lastMarkedPreedit != st.preedit || lastMarkedCursorPos != st.cursor_pos {
             let range = NSRange(location: 0, length: st.preedit.utf16.count)
             var attrs: [NSAttributedString.Key: Any] = [
                 .underlineStyle: NSUnderlineStyle.single.rawValue,
@@ -349,13 +482,15 @@ final class JyutIMKController: IMKInputController {
                 }
             }
             let attr = NSAttributedString(string: st.preedit, attributes: attrs)
-            let selLoc = min(st.cursor_pos, st.preedit.utf16.count)
+            let selLoc = max(0, min(st.cursor_pos, st.preedit.utf16.count))
             client.setMarkedText(
                 attr,
                 selectionRange: NSRange(location: selLoc, length: 0),
                 replacementRange: notFound
             )
             hasMarkedText = true
+            lastMarkedPreedit = st.preedit
+            lastMarkedCursorPos = st.cursor_pos
         }
 
         isPredictionVisible = st.is_prediction && !st.page_candidates.isEmpty
@@ -366,10 +501,30 @@ final class JyutIMKController: IMKInputController {
         }
     }
 
+    private static func isVersion(_ remote: String, newerThan local: String) -> Bool {
+        let parse: (String) -> [Int] = { raw in
+            raw.trimmingCharacters(in: CharacterSet(charactersIn: "vV \t\n"))
+                .split(separator: ".")
+                .map { Int($0.prefix(while: { $0.isNumber })) ?? 0 }
+        }
+        let r = parse(remote)
+        let l = parse(local)
+        let count = max(r.count, l.count)
+        for i in 0..<count {
+            let rv = i < r.count ? r[i] : 0
+            let lv = i < l.count ? l[i] : 0
+            if rv != lv { return rv > lv }
+        }
+        return false
+    }
+
     // Native macOS Input Source Menu (1-to-1 parity with Windows System Tray v0.5.0)
     override func menu() -> NSMenu! {
         let menu = NSMenu(title: "JyutIME")
         let state = RustEngine.shared.getState()?.state
+        if let state = state {
+            updateCachedState(state)
+        }
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.5.0"
 
         let header = NSMenuItem(title: "JyutIME 粵拼 v\(version)", action: nil, keyEquivalent: "")
@@ -417,9 +572,13 @@ final class JyutIMKController: IMKInputController {
 
         menu.addItem(NSMenuItem.separator())
 
-        let settingsItem = NSMenuItem(title: "開啟 JyutIME 設定…", action: #selector(openSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: "開啟 JyutIME 設定…", action: #selector(openSettings), keyEquivalent: "")
         settingsItem.target = self
         menu.addItem(settingsItem)
+
+        let folderItem = NSMenuItem(title: "開啟設定資料夾", action: #selector(openConfigFolder), keyEquivalent: "")
+        folderItem.target = self
+        menu.addItem(folderItem)
 
         let syncItem = NSMenuItem(title: "立即同步 Google Drive", action: #selector(syncUserDb), keyEquivalent: "")
         syncItem.target = self
@@ -429,7 +588,13 @@ final class JyutIMKController: IMKInputController {
         reloadItem.target = self
         menu.addItem(reloadItem)
 
-        let updateItem = NSMenuItem(title: "檢查更新…", action: #selector(checkUpdates), keyEquivalent: "")
+        let hasNewUpdate: Bool = {
+            guard let remote = UserDefaults.standard.string(forKey: JyutConstants.latestRemoteVersionKey),
+                  !remote.isEmpty else { return false }
+            return Self.isVersion(remote, newerThan: version)
+        }()
+        let updateTitle = hasNewUpdate ? "檢查更新… •（有新版本）" : "檢查更新…"
+        let updateItem = NSMenuItem(title: updateTitle, action: #selector(checkUpdates), keyEquivalent: "")
         updateItem.target = self
         menu.addItem(updateItem)
 
@@ -440,74 +605,95 @@ final class JyutIMKController: IMKInputController {
         SettingsWindowController.shared.show()
     }
 
+    @objc private func openConfigFolder() {
+        let dir = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first!
+            .appendingPathComponent("JyutIME")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
+
     @objc private func toggleAscii() {
         if let resp = RustEngine.shared.toggleOption("ascii_mode") {
-            hasMarkedText = false
-            isPredictionVisible = false
-            CandidateWindowController.shared.hide()
             if let client = activeClient {
+                applyResponse(resp, client: client)
                 ModeToastController.shared.applyTheme(resp.state.candidate_theme)
                 ModeToastController.shared.showModeToast(
                     ascii: resp.state.ascii_mode,
                     at: caretRect(for: client)
                 )
+            } else {
+                updateCachedState(resp.state)
+                hasMarkedText = false
+                lastMarkedPreedit = ""
+                lastMarkedCursorPos = -1
+                isPredictionVisible = false
+                CandidateWindowController.shared.hide()
             }
         }
     }
 
     @objc private func toggleSimplified() {
         if let resp = RustEngine.shared.toggleOption("simplified_chinese") {
-            if let client = activeClient {
-                ModeToastController.shared.applyTheme(resp.state.candidate_theme)
-                ModeToastController.shared.showBadgeToast(
-                    label: resp.state.simplified_chinese ? "簡" : "繁",
-                    useAccent: resp.state.simplified_chinese,
-                    at: caretRect(for: client)
-                )
-            }
-            NotificationCenter.default.post(name: Self.configDidChangeNotification, object: nil)
+            updateCachedState(resp.state)
+            ModeToastController.shared.applyTheme(resp.state.candidate_theme)
+            ModeToastController.shared.showBadgeToast(
+                label: resp.state.simplified_chinese ? "簡" : "繁",
+                useAccent: resp.state.simplified_chinese,
+                at: toastAnchorRect()
+            )
+            NotificationCenter.default.post(name: JyutConstants.configDidChangeNotification, object: nil)
         }
     }
 
     @objc private func togglePunct() {
         if let resp = RustEngine.shared.toggleOption("full_width_punct") {
-            if let client = activeClient {
-                ModeToastController.shared.applyTheme(resp.state.candidate_theme)
-                ModeToastController.shared.showBadgeToast(
-                    label: resp.state.full_width_punct ? "全" : "半",
-                    useAccent: resp.state.full_width_punct,
-                    at: caretRect(for: client)
-                )
-            }
-            NotificationCenter.default.post(name: Self.configDidChangeNotification, object: nil)
+            updateCachedState(resp.state)
+            ModeToastController.shared.applyTheme(resp.state.candidate_theme)
+            ModeToastController.shared.showBadgeToast(
+                label: resp.state.full_width_punct ? "全" : "半",
+                useAccent: resp.state.full_width_punct,
+                at: toastAnchorRect()
+            )
+            NotificationCenter.default.post(name: JyutConstants.configDidChangeNotification, object: nil)
         }
     }
 
     @objc private func toggleJyutpingHint() {
-        if RustEngine.shared.toggleOption("show_jyutping_hint") != nil {
-            NotificationCenter.default.post(name: Self.configDidChangeNotification, object: nil)
+        if let resp = RustEngine.shared.toggleOption("show_jyutping_hint") {
+            updateCachedState(resp.state)
+            CandidateWindowController.shared.refresh(state: resp.state)
+            NotificationCenter.default.post(name: JyutConstants.configDidChangeNotification, object: nil)
         }
     }
 
     @objc private func toggleEmoji() {
-        if RustEngine.shared.toggleOption("emoji") != nil {
-            NotificationCenter.default.post(name: Self.configDidChangeNotification, object: nil)
+        if let resp = RustEngine.shared.toggleOption("emoji") {
+            updateCachedState(resp.state)
+            CandidateWindowController.shared.refresh(state: resp.state)
+            NotificationCenter.default.post(name: JyutConstants.configDidChangeNotification, object: nil)
         }
     }
 
     @objc private func togglePrediction() {
         if let resp = RustEngine.shared.toggleOption("prediction") {
+            updateCachedState(resp.state)
             isPredictionVisible = resp.state.is_prediction && !resp.state.page_candidates.isEmpty
             if !isPredictionVisible && !hasMarkedText {
                 CandidateWindowController.shared.hide()
+            } else {
+                CandidateWindowController.shared.refresh(state: resp.state)
             }
-            NotificationCenter.default.post(name: Self.configDidChangeNotification, object: nil)
+            NotificationCenter.default.post(name: JyutConstants.configDidChangeNotification, object: nil)
         }
     }
 
     @objc private func toggleHkVariants() {
-        if RustEngine.shared.toggleOption("hk_variants") != nil {
-            NotificationCenter.default.post(name: Self.configDidChangeNotification, object: nil)
+        if let resp = RustEngine.shared.toggleOption("hk_variants") {
+            updateCachedState(resp.state)
+            CandidateWindowController.shared.refresh(state: resp.state)
+            NotificationCenter.default.post(name: JyutConstants.configDidChangeNotification, object: nil)
         }
     }
 
@@ -515,24 +701,27 @@ final class JyutIMKController: IMKInputController {
         let cfgResp = RustEngine.shared.reloadConfig()
         _ = RustEngine.shared.reloadCustomWords()
         if let st = cfgResp?.state {
+            updateCachedState(st)
             isPredictionVisible = st.is_prediction && !st.page_candidates.isEmpty
             ModeToastController.shared.applyTheme(st.candidate_theme)
+            CandidateWindowController.shared.refresh(state: st)
         }
-        NotificationCenter.default.post(name: Self.configDidChangeNotification, object: nil)
+        NotificationCenter.default.post(name: JyutConstants.configDidChangeNotification, object: nil)
     }
 
     @objc private func syncUserDb() {
+        let anchor = toastAnchorRect()
         DispatchQueue.global(qos: .userInitiated).async {
             let summary = RustEngine.shared.syncAll()
             DispatchQueue.main.async {
                 if summary.ok {
-                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: "lastSyncAt")
-                    NotificationCenter.default.post(name: Self.didSyncNotification, object: summary.message)
+                    UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: JyutConstants.lastSyncAtKey)
+                    NotificationCenter.default.post(name: JyutConstants.didSyncNotification, object: summary.message)
                 }
-                let alert = NSAlert()
-                alert.messageText = summary.ok ? "同步完成" : "同步失敗"
-                alert.informativeText = summary.message
-                alert.runModal()
+                ModeToastController.shared.showNotice(
+                    summary.ok ? "已同步" : "同步失敗",
+                    anchorRect: anchor
+                )
             }
         }
     }
@@ -550,18 +739,33 @@ final class JyutIMKController: IMKInputController {
                     alert.runModal()
                     return
                 }
+                let defaults = UserDefaults.standard
+                defaults.set(Date().timeIntervalSince1970, forKey: JyutConstants.lastUpdateCheckAtKey)
                 let current = result.current_version ?? fallbackVersion
-                if result.has_update, let latest = result.latest_version {
+                if result.has_update, let latest = result.latest_version, !latest.isEmpty {
+                    defaults.set(latest, forKey: JyutConstants.latestRemoteVersionKey)
+                    if let urlStr = result.release_url,
+                       let url = URL(string: urlStr),
+                       let scheme = url.scheme?.lowercased(),
+                       scheme == "https" || scheme == "http" {
+                        defaults.set(urlStr, forKey: JyutConstants.latestReleaseUrlKey)
+                    } else {
+                        defaults.removeObject(forKey: JyutConstants.latestReleaseUrlKey)
+                    }
                     alert.messageText = "發現新版本 v\(latest)"
                     alert.informativeText = "目前版本為 v\(current)，是否前往下載頁面？"
                     alert.addButton(withTitle: "前往下載")
                     alert.addButton(withTitle: "稍後")
                     if alert.runModal() == .alertFirstButtonReturn,
                        let urlStr = result.release_url,
-                       let url = URL(string: urlStr) {
+                       let url = URL(string: urlStr),
+                       let scheme = url.scheme?.lowercased(),
+                       scheme == "https" || scheme == "http" {
                         NSWorkspace.shared.open(url)
                     }
                 } else {
+                    defaults.removeObject(forKey: JyutConstants.latestRemoteVersionKey)
+                    defaults.removeObject(forKey: JyutConstants.latestReleaseUrlKey)
                     alert.messageText = "目前已是最新版本"
                     alert.informativeText = "JyutIME 粵拼 v\(current) 已是最新版本。"
                     alert.addButton(withTitle: "好")

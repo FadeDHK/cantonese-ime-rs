@@ -1,13 +1,13 @@
 import Foundation
 
-struct CandidateItem: Codable {
+struct CandidateItem: Codable, Equatable {
     let label: String
     let text: String
     let comment: String
     let is_emoji: Bool
 }
 
-struct CompositionState: Codable {
+struct CompositionState: Codable, Equatable {
     let preedit: String
     let cursor_pos: Int
     let page_candidates: [CandidateItem]
@@ -151,6 +151,8 @@ struct GDriveLoginResult: Codable {
 final class RustEngine {
     static let shared = RustEngine()
     private var ptr: OpaquePointer?
+    private let decoder = JSONDecoder()
+    private let decoderLock = NSLock()
 
     private init() {
         guard let resPath = Bundle.main.resourcePath else { return }
@@ -346,6 +348,15 @@ final class RustEngine {
         defer { jyutime_free_string(raw) }
         let len = strlen(raw)
         let data = Data(bytesNoCopy: raw, count: len, deallocator: .none)
-        return try? JSONDecoder().decode(T.self, from: data)
+        decoderLock.lock()
+        defer { decoderLock.unlock() }
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            #if DEBUG
+            NSLog("[JyutIME][RustBridge] JSON decode failed for %@: %@", String(describing: T.self), error.localizedDescription)
+            #endif
+            return nil
+        }
     }
 }

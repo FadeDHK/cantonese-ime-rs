@@ -154,15 +154,22 @@ fn default_app_options() -> BTreeMap<String, AppOption> {
         "com.googlecode.iterm2",
         "dev.warp.Warp-Stable",
         "com.mitchellh.ghostty",
+        "com.github.wez.wezterm",
         "org.alacritty",
         "net.kovidgoyal.kitty",
         "com.microsoft.VSCode",
+        "com.microsoft.VSCodeInsiders",
         "com.todesktop.230313mzl4w4u92", // Cursor
+        "dev.zed.Zed",
+        "com.sublimetext.4",
+        "com.jetbrains.intellij",
         "com.apple.dt.Xcode",
         "com.apple.Spotlight",
         "com.raycast.macos",
         "com.runningwithcrayons.Alfred",
         "org.vim.MacVim",
+        "com.apple.ScreenSharing",
+        "com.microsoft.rdc.macos",
         // Windows terminals, IDEs (lowercased exe names)
         "windowsterminal.exe",
         "cmd.exe",
@@ -227,7 +234,8 @@ impl Config {
 
     pub fn save_to(&self, path: &Path) -> Result<(), String> {
         let s = serde_json::to_string_pretty(self).map_err(|e| format!("序列化設定失敗：{e}"))?;
-        crate::fs_util::atomic_write(path, s.as_bytes(), false)
+        // config.json may contain gdrive_client_secret; keep it owner-only (0600 on Unix).
+        crate::fs_util::atomic_write(path, s.as_bytes(), true)
     }
 
     pub fn to_synced_prefs(&self) -> SyncedPrefs {
@@ -270,7 +278,9 @@ impl Config {
         self.simplified_chinese = remote.simplified_chinese;
         self.show_jyutping_hint = remote.show_jyutping_hint;
         self.caps_lock_switch = remote.caps_lock_switch;
-        self.app_options = remote.app_options.clone();
+        for (k, v) in &remote.app_options {
+            self.app_options.insert(k.clone(), v.clone());
+        }
         self.updated_at = remote.updated_at;
         true
     }
@@ -329,5 +339,72 @@ mod tests {
         assert!(local.apply_synced_prefs(&remote));
         assert_eq!(local.candidate_theme, "system");
         assert_eq!(local.candidate_density, "comfortable");
+    }
+
+    #[test]
+    fn apply_synced_prefs_merges_app_options_per_key() {
+        let mut local = Config {
+            updated_at: 10,
+            ..Default::default()
+        };
+        local.app_options.clear();
+        local
+            .app_options
+            .insert("com.example.mac-only".to_string(), AppOption { ascii_mode: true });
+        local
+            .app_options
+            .insert("shared.app".to_string(), AppOption { ascii_mode: true });
+
+        let mut remote = local.to_synced_prefs();
+        remote.app_options.clear();
+        remote
+            .app_options
+            .insert("win-only.exe".to_string(), AppOption { ascii_mode: true });
+        remote
+            .app_options
+            .insert("shared.app".to_string(), AppOption { ascii_mode: false });
+        remote.updated_at = 20;
+
+        assert!(local.apply_synced_prefs(&remote));
+        assert_eq!(local.app_options.get("com.example.mac-only").map(|o| o.ascii_mode), Some(true));
+        assert_eq!(local.app_options.get("win-only.exe").map(|o| o.ascii_mode), Some(true));
+        assert_eq!(local.app_options.get("shared.app").map(|o| o.ascii_mode), Some(false));
+    }
+
+    #[test]
+    fn default_app_options_includes_new_macos_apps() {
+        let cfg = Config::default();
+        for id in [
+            "com.jetbrains.intellij",
+            "com.github.wez.wezterm",
+            "com.apple.ScreenSharing",
+            "com.microsoft.rdc.macos",
+            "dev.zed.Zed",
+            "com.sublimetext.4",
+            "com.microsoft.VSCodeInsiders",
+        ] {
+            assert!(cfg.default_ascii_for_app(id), "missing default ascii_mode for {id}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_save_sets_private_permissions_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "jyutime_config_perm_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("config.json");
+        let cfg = Config {
+            gdrive_client_secret: Some("dummy-test-value".to_string()),
+            ..Default::default()
+        };
+        cfg.save_to(&path).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "config.json must be 0600, got {:o}", mode);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
