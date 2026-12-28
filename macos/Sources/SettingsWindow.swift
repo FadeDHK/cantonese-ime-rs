@@ -1638,6 +1638,27 @@ private struct ThemeSwatchStrip: View {
     }
 }
 
+private struct DiagonalSplitShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX + rect.width * 0.58, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.42, y: rect.maxY))
+        p.closeSubpath()
+        return p
+    }
+}
+
+private struct DiagonalSeamShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        p.move(to: CGPoint(x: rect.minX + rect.width * 0.58, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.minX + rect.width * 0.42, y: rect.maxY))
+        return p
+    }
+}
+
 private struct ThemeSwatchCard: View {
     let preset: JyutThemePreset
     let isSelected: Bool
@@ -1647,39 +1668,49 @@ private struct ThemeSwatchCard: View {
     let action: () -> Void
 
     var body: some View {
-        let palette = JyutThemeTokens.resolve(preset: preset, isDark: isDark)
+        let lightPalette = JyutThemeTokens.resolve(preset: preset, isDark: false)
+        let darkPalette = JyutThemeTokens.resolve(preset: preset, isDark: true)
+        let activePalette = isDark ? darkPalette : lightPalette
         Button(action: action) {
             VStack(spacing: 6) {
                 ZStack(alignment: .topTrailing) {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [palette.bgTopColor, palette.bgBotColor],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
+                    ZStack {
+                        LinearGradient(
+                            colors: [lightPalette.bgTopColor, lightPalette.bgBotColor],
+                            startPoint: .top,
+                            endPoint: .bottom
                         )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .stroke(palette.borderSolidColor, lineWidth: 1)
+                        LinearGradient(
+                            colors: [darkPalette.bgTopColor, darkPalette.bgBotColor],
+                            startPoint: .top,
+                            endPoint: .bottom
                         )
-                        .overlay(
-                            HStack(spacing: 5) {
-                                Text("JY")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundColor(palette.hselFgColor)
-                                    .frame(width: 32, height: 15)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                                            .fill(palette.accentColor)
-                                    )
-                                RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                    .fill(palette.textColor.opacity(0.35))
-                                    .frame(height: 6)
-                            }
-                            .padding(.horizontal, 7)
-                        )
-                        .frame(height: 40)
+                        .clipShape(DiagonalSplitShape())
+                        DiagonalSeamShape()
+                            .stroke(Color.primary.opacity(0.14), lineWidth: 0.6)
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .stroke(activePalette.borderSolidColor, lineWidth: 1)
+                    )
+                    .overlay(
+                        HStack(spacing: 8) {
+                            Text("JY")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(lightPalette.hselFgColor)
+                                .frame(width: 30, height: 15)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                                        .fill(lightPalette.accentColor)
+                                )
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(darkPalette.textColor.opacity(0.52))
+                                .frame(height: 6)
+                        }
+                        .padding(.horizontal, 8)
+                    )
+                    .frame(height: 40)
 
                     if isSelected {
                         Image(systemName: "checkmark.circle.fill")
@@ -1798,8 +1829,9 @@ struct SettingsView: View {
                 .frame(maxWidth: .infinity)
 
             ZStack(alignment: .bottomTrailing) {
-                HStack(spacing: 14) {
+                HStack(alignment: .top, spacing: 14) {
                     sidebar
+                        .padding(.top, 38)
                     VStack(alignment: .leading, spacing: 10) {
                         if let err = vm.loadErrorBanner {
                             ErrorBannerView(message: err) {
@@ -1809,9 +1841,9 @@ struct SettingsView: View {
                         detailPane
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
+                    .padding(.top, 18)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .padding(.top, 38)
                 .padding(.horizontal, 14)
                 .padding(.bottom, 14)
 
@@ -1891,11 +1923,6 @@ struct SettingsView: View {
                                 .font(.system(size: 13, weight: selected ? .semibold : .regular))
                                 .foregroundColor(.primary)
                             Spacer()
-                            if selected {
-                                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                    .fill(Color.accentColor)
-                                    .frame(width: 3, height: 14)
-                            }
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
@@ -1948,7 +1975,7 @@ struct SettingsView: View {
                                 ProgressView()
                                     .controlSize(.mini)
                             } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
+                                Image(systemName: "arrow.down.circle")
                                     .font(.system(size: 10.5, weight: .semibold))
                             }
                             Text(vm.checkingUpdate ? "檢查中" : "檢查更新")
@@ -2059,7 +2086,7 @@ struct SettingsView: View {
                                 .font(.system(size: 11))
                                 .foregroundColor(Color(red: 0.90, green: 0.58, blue: 0.12))
                         } else {
-                            Text("提示：點擊預覽候選詞可切換焦點，配色與候選視窗共用同一組色彩權杖。")
+                            Text("提示：點擊預覽候選詞可切換焦點，與實際候選視窗同步套用相同配色。")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
                         }
@@ -2186,7 +2213,7 @@ struct SettingsView: View {
                 .padding(14)
                 .jyGlassSurfaceCard(cornerRadius: 12)
             }
-            .padding(.trailing, 4)
+            .padding(.trailing, 10)
             .padding(.bottom, 12)
         }
     }
@@ -2273,10 +2300,7 @@ struct SettingsView: View {
 
         return VStack(alignment: .leading, spacing: 5) {
             // Preedit header bar with mode chips (including 聯想 chip matching CandidateWindow)
-            HStack(spacing: 6) {
-                RoundedRectangle(cornerRadius: metrics.accentBarR, style: .continuous)
-                    .fill(palette.accentColor)
-                    .frame(width: metrics.accentBarW, height: (preSize + 4) * metrics.vertBarRatio + 4)
+            HStack(spacing: 4) {
                 Text("m goi")
                     .font(.system(size: preSize, weight: .semibold))
                     .foregroundColor(palette.textColor)
@@ -2713,7 +2737,7 @@ struct SettingsView: View {
                 .padding(14)
                 .jyGlassSurfaceCard(cornerRadius: 12)
             }
-            .padding(.trailing, 4)
+            .padding(.trailing, 10)
             .padding(.bottom, 12)
         }
     }
@@ -2914,7 +2938,7 @@ struct SettingsView: View {
                     .foregroundColor(.secondary)
                     .padding(.horizontal, 4)
             }
-            .padding(.trailing, 4)
+            .padding(.trailing, 10)
             .padding(.bottom, 12)
         }
     }

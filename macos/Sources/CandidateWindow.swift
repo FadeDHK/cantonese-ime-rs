@@ -183,7 +183,8 @@ final class CandidateWindowController {
         preeditRow.addSubview(rightChipsStack)
 
         accentLeading = accentBar.leadingAnchor.constraint(equalTo: preeditRow.leadingAnchor, constant: 12)
-        preeditLeading = preeditLabel.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 6)
+        preeditLeading = preeditLabel.leadingAnchor.constraint(equalTo: preeditRow.leadingAnchor, constant: 12)
+        accentBar.isHidden = true
         preeditTop = preeditLabel.topAnchor.constraint(equalTo: preeditRow.topAnchor, constant: 8)
         preeditBottom = preeditLabel.bottomAnchor.constraint(equalTo: preeditRow.bottomAnchor, constant: -6)
         predChipLeading = predictionChip.leadingAnchor.constraint(equalTo: preeditRow.leadingAnchor, constant: 12)
@@ -496,6 +497,7 @@ final class CandidateWindowController {
         if layoutChanged {
             outerMinWidthConstraint.constant = isVertical ? 180 : 120
             accentLeading.constant = m.padX
+            preeditLeading.constant = m.padX
             predChipLeading.constant = m.padX
             rightChipsTrailing.constant = -m.padX
             rightChipsStack.spacing = m.chipGap
@@ -580,7 +582,7 @@ final class CandidateWindowController {
                 rightChipsLeadingFromPred.isActive = true
             } else {
                 predictionChip.isHidden = true
-                accentBar.isHidden = false
+                accentBar.isHidden = true
                 preeditLabel.isHidden = false
 
                 // `cursor_pos` from Rust is always in UTF-16 code units; index NSString directly
